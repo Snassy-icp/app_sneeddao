@@ -836,6 +836,85 @@ shared (deployer) persistent actor class SneedLock() = this {
     log_info(principal, correlation_id, "Updated position lock with new expiry: " # debug_show(updatedPositionLock));
   };
 
+  ////////////////
+  // emergency unlocks (SNS proposal only, GNSF)
+  ////////////////
+
+  /// The still-locked position locks on one pool (or on every pool), as (owner, pool, lock).
+  /// Locks with an operation in flight are left out and answered separately.
+  private func emergency_targets(only_pool : ?Principal) : ([(Principal, T.SwapCanisterId, T.PositionLock)], [T.LockId]) {
+    let now = NowAsNat64();
+    let targets = Buffer.Buffer<(Principal, T.SwapCanisterId, T.PositionLock)>(16);
+    let skipped = Buffer.Buffer<T.LockId>(0);
+    for ((owner, by_pool) in state.principal_position_locks.entries()) {
+      for ((swap, locks) in by_pool.entries()) {
+        let wanted = switch (only_pool) { case (?p) Principal.equal(p, swap); case null true };
+        if (wanted) {
+          for (lock in List.toIter(locks)) {
+            if (lock.expiry > now or Map.has(dissolve_infos, nhash, lock.lock_id)) {
+              if (Map.has(lock_ids_in_flight, nhash, lock.lock_id)) { skipped.add(lock.lock_id) }
+              else { targets.add((owner, swap, lock)) };
+            };
+          };
+        };
+      };
+    };
+    (Buffer.toArray(targets), Buffer.toArray(skipped));
+  };
+
+  /// Ends the locks found by emergency_targets now: expiry = now, no dissolve delay. Synchronous
+  /// and without calls, so it works while the pool does not answer. Owners withdraw as usual.
+  private func emergency_unlock<system>(caller : Principal, only_pool : ?Principal, reason : Text) : T.EmergencyUnlockResult {
+    if (not Principal.equal(caller, sneed_governance)) {
+      Debug.trap("Only the SNEED governance canister can call this (by SNS proposal).");
+    };
+    let correlation_id = get_next_correlation_id();
+    let now = NowAsNat64();
+    let (targets, skipped) = emergency_targets(only_pool);
+    let unlocked = Buffer.Buffer<T.LockId>(targets.size());
+    for ((owner, swap, lock) in targets.vals()) {
+      Map.delete(dissolve_infos, nhash, lock.lock_id);
+      update_position_lock_expiry(owner, correlation_id, swap, lock, now);
+      icrc3_add<system>("sneedlock_emergency_unlock", [
+        ("cid", #Nat(correlation_id)), ("caller", Icrc3Log.principal(caller)), ("owner", Icrc3Log.principal(owner)),
+        ("lock_id", #Nat(lock.lock_id)), ("kind", #Text("position")), ("pool", Icrc3Log.principal(swap)),
+        ("position_id", #Nat(lock.position_id)), ("old_expiry", Icrc3Log.nat64(lock.expiry)),
+        ("expiry", Icrc3Log.nat64(now)), ("reason", #Text(reason)),
+      ]);
+      unlocked.add(lock.lock_id);
+    };
+    log_info(caller, correlation_id, "Emergency unlock (" # (switch (only_pool) { case (?p) "pool " # Principal.toText(p); case null "all pools" })
+      # "): unlocked " # debug_show(Buffer.toArray(unlocked)) # ", skipped in flight " # debug_show(skipped) # ". Reason: " # reason);
+    { unlocked = Buffer.toArray(unlocked); skipped_in_flight = skipped };
+  };
+
+  private func emergency_validate(only_pool : ?Principal, reason : Text) : { #Ok : Text; #Err : Text } {
+    if (reason.size() == 0) { return #Err("Give a reason: it is written to the ICRC-3 log with every unlocked lock.") };
+    if (reason.size() > 1_000) { return #Err("The reason is longer than 1000 bytes.") };
+    let (targets, skipped) = emergency_targets(only_pool);
+    #Ok("Emergency unlock of " # (switch (only_pool) { case (?p) "the position locks on pool " # Principal.toText(p); case null "the position locks on all pools" })
+      # ": " # Nat.toText(targets.size()) # " lock(s) still locked now (" # debug_show(Array.map<(Principal, T.SwapCanisterId, T.PositionLock), T.LockId>(targets, func(t) { t.2.lock_id }))
+      # "), " # Nat.toText(skipped.size()) # " busy. Reason: " # reason);
+  };
+
+  /// GNSF: unlock every locked LP position of one pool now. Does not call the pool.
+  public shared ({ caller }) func emergency_unlock_pool(pool : Principal, reason : Text) : async T.EmergencyUnlockResult {
+    emergency_unlock<system>(caller, ?pool, reason);
+  };
+
+  /// GNSF: unlock every locked LP position on every pool now. Does not call any pool.
+  public shared ({ caller }) func emergency_unlock_all_pools(reason : Text) : async T.EmergencyUnlockResult {
+    emergency_unlock<system>(caller, null, reason);
+  };
+
+  public query func validate_emergency_unlock_pool(pool : Principal, reason : Text) : async { #Ok : Text; #Err : Text } {
+    emergency_validate(?pool, reason);
+  };
+
+  public query func validate_emergency_unlock_all_pools(reason : Text) : async { #Ok : Text; #Err : Text } {
+    emergency_validate(null, reason);
+  };
+
   public shared ({ caller }) func claim_position(swap_canister_id : Principal, position_id : T.PositionId) : async Bool /*ClaimPositionResult*/ {
     // Anyone can call as the anonymous principal, so a claim (and a lock) held by it would be anyone's.
     if (Principal.isAnonymous(caller)) { return false };
@@ -3486,6 +3565,7 @@ shared (deployer) persistent actor class SneedLock() = this {
       "sneedlock_payment_withdraw",
       "sneedlock_stranded",
       "sneedlock_stranded_settle",
+      "sneedlock_emergency_unlock",
     ];
   };
 
@@ -5929,6 +6009,10 @@ shared (deployer) persistent actor class SneedLock() = this {
     #claim_position_fees : Any;
     #clear_expired_locks : Any;
     #clear_expired_position_locks : Any;
+    #emergency_unlock_all_pools : Any;
+    #emergency_unlock_pool : Any;
+    #validate_emergency_unlock_all_pools : Any;
+    #validate_emergency_unlock_pool : Any;
     #create_lock : Any;
     #create_position_lock : Any;
     #extend_lock : Any;
@@ -6057,6 +6141,8 @@ shared (deployer) persistent actor class SneedLock() = this {
         or #get_verified_pool _
         or #has_expired_locks _
         or #has_expired_position_locks _
+        or #validate_emergency_unlock_all_pools _
+        or #validate_emergency_unlock_pool _
         or #icrc10_supported_standards _
         or #icrc37_get_collection_approvals _
         or #icrc37_get_token_approvals _
