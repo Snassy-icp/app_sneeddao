@@ -1063,6 +1063,11 @@ shared (deployer) persistent actor class Sneedex(initConfig : ?T.Config) = this 
         lockBidEscrow(bid.id);
         try {
             let fee = await* AssetHandlers.getTokenFee(offer.price_token_ledger);
+            // the await let other messages run: refund only a bid that is still lost and escrowed
+            switch (getBid(bid.id)) {
+                case (?b) { if (b.state != #Lost or not b.tokens_escrowed) { return #err(#InvalidState("Can only refund lost bids")) } };
+                case null { return #err(#BidNotFound) };
+            };
             let refundAmount = if (bid.amount > fee) { bid.amount - fee } else { 0 };
             if (refundAmount == 0) {
                 return #err(#InsufficientFunds({ available = bid.amount; required = fee }));
@@ -1337,6 +1342,11 @@ shared (deployer) persistent actor class Sneedex(initConfig : ?T.Config) = this 
                     switch (getBid(b.id)) {
                         case null { return #err(#BidNotFound) };
                         case (?bid) {
+                            // the buyer gets the assets only for a bid that won: Won, or ClaimedBySeller
+                            // once the seller is paid (never Lost, Refunded or Pending)
+                            if (toBuyer and bid.state != #Won and bid.state != #ClaimedBySeller) {
+                                return #err(#InvalidState("The winning bid is not in the Won state; assets cannot be released"));
+                            };
                             if (bid.state == #Won) {
                                 let paidCut = cutPaidForBid(bid.id);
                                 let due = if (bid.amount > paidCut) { bid.amount - paidCut } else { 0 };
@@ -3439,6 +3449,30 @@ shared (deployer) persistent actor class Sneedex(initConfig : ?T.Config) = this 
                             return #err(#BidTooLow({ minimum = minBid }));
                         };
                         
+                        // Cap bid at buyout price if it exceeds it (no overbidding)
+                        // If bid >= buyout, user only pays buyout price
+                        let effectiveAmount = switch (offer.buyout_price) {
+                            case (?buyout) {
+                                if (amount >= buyout) { buyout } else { amount };
+                            };
+                            case null { amount };
+                        };
+                        
+                        // Hold this bid's escrow lock across the awaits below. Before
+                        // confirmation the withdrawal reserve is zero, so without the
+                        // lock the bidder could withdraw the escrow between the balance
+                        // verification and the bid being marked escrowed — confirming a
+                        // bid backed by nothing. Released in the finally block at the end.
+                        //
+                        // The lock is taken before the first await (the increment check reads the
+                        // ledger fee), with no await since the checks above: two confirmations of
+                        // the same bid cannot both pass the `tokens_escrowed` check.
+                        if (isBidEscrowLocked(bidId)) {
+                            return #err(#InvalidState("An escrow operation is already in progress for this bid"));
+                        };
+                        lockBidEscrow(bidId);
+
+                        try {
                         // Check must be higher than current highest bid (with minimum increment if specified)
                         switch (getHighestBid(bid.offer_id)) {
                             case (?highest) {
@@ -3466,26 +3500,11 @@ shared (deployer) persistent actor class Sneedex(initConfig : ?T.Config) = this 
                             case null {};
                         };
                         
-                        // Cap bid at buyout price if it exceeds it (no overbidding)
-                        // If bid >= buyout, user only pays buyout price
-                        let effectiveAmount = switch (offer.buyout_price) {
-                            case (?buyout) {
-                                if (amount >= buyout) { buyout } else { amount };
-                            };
-                            case null { amount };
+                        // the awaits above let other messages run: this bid must still be unconfirmed
+                        switch (getBid(bidId)) {
+                            case (?b) { if (b.tokens_escrowed or b.state != #Pending) { return #err(#InvalidState("Bid already confirmed")) } };
+                            case null { return #err(#BidNotFound) };
                         };
-                        
-                        // Hold this bid's escrow lock across the awaits below. Before
-                        // confirmation the withdrawal reserve is zero, so without the
-                        // lock the bidder could withdraw the escrow between the balance
-                        // verification and the bid being marked escrowed — confirming a
-                        // bid backed by nothing. Released in the finally block at the end.
-                        if (isBidEscrowLocked(bidId)) {
-                            return #err(#InvalidState("An escrow operation is already in progress for this bid"));
-                        };
-                        lockBidEscrow(bidId);
-
-                        try {
                         // Verify tokens in escrow (at least the effective amount)
                         let subaccount = Utils.bidEscrowSubaccount(caller, bidId);
                         let verifyResult = await* AssetHandlers.verifyTokenEscrow(
@@ -3622,7 +3641,7 @@ shared (deployer) persistent actor class Sneedex(initConfig : ?T.Config) = this 
                                             // bidder's tokens are already escrowed, so mark the bid
                                             // Lost and refund it rather than returning a misleading
                                             // success and stranding the payment.
-                                            switch (await completeOfferInternal(bid.offer_id, bidId, "buyout", ?caller)) {
+                                            switch (completeOfferNow<system>(bid.offer_id, bidId, "buyout", ?caller)) {
                                                 case (#ok()) { /* won the buyout */ };
                                                 case (#err(_)) {
                                                     switch (getBid(bidId)) {
@@ -3670,14 +3689,10 @@ shared (deployer) persistent actor class Sneedex(initConfig : ?T.Config) = this 
     // OFFER COMPLETION
     // ============================================
     
-    /// Internal function to complete an offer with a winning bid
-    /// `reason` (buyout, accept, expiry) and `caller` (null for the expiration worker) are for the activity log.
-    func completeOfferInternal(offerId : T.OfferId, winningBidId : T.BidId, reason : Text, caller : ?Principal) : async T.Result<()> {
-        completeOfferNow<system>(offerId, winningBidId, reason, caller);
-    };
-
-    /// completeOfferInternal without the self-call: no await, so the expiration worker completes an
-    /// offer within its own message and has no call of its own that could fail.
+    /// Completes an offer with a winning bid, within the caller's message (no await): buyout,
+    /// acceptBid, processExpiration and the expiration worker all read the winner and complete in
+    /// one step. `reason` (buyout, accept, expiry) and `caller` (null for the expiration worker)
+    /// are for the activity log.
     func completeOfferNow<system>(offerId : T.OfferId, winningBidId : T.BidId, reason : Text, caller : ?Principal) : T.Result<()> {
         switch (getOffer(offerId)) {
             case null { return #err(#OfferNotFound) };
@@ -3690,6 +3705,16 @@ shared (deployer) persistent actor class Sneedex(initConfig : ?T.Config) = this 
                 // stranding the first winner's escrowed payment.
                 if (offer.state != #Active) {
                     return #err(#InvalidState("Offer is not active and cannot be completed"));
+                };
+                // Only a confirmed bid that is still pending can win: never one that was outbid
+                // (Lost), refunded, or is not escrowed.
+                switch (getBid(winningBidId)) {
+                    case (?w) {
+                        if (w.offer_id != offerId or w.state != #Pending or not w.tokens_escrowed) {
+                            return #err(#InvalidState("The winning bid is not a confirmed, pending bid of this offer"));
+                        };
+                    };
+                    case null { return #err(#BidNotFound) };
                 };
 
                 // Update offer state
@@ -3789,7 +3814,8 @@ shared (deployer) persistent actor class Sneedex(initConfig : ?T.Config) = this 
                         return #err(#InvalidState("No bids to accept"));
                     };
                     case (?highest) {
-                        await completeOfferInternal(offerId, highest.id, "accept", ?caller);
+                        // in this message: the highest bid is still what it was when read
+                        completeOfferNow<system>(offerId, highest.id, "accept", ?caller);
                     };
                 };
             };
@@ -3818,7 +3844,7 @@ shared (deployer) persistent actor class Sneedex(initConfig : ?T.Config) = this 
                         switch (getHighestBid(offerId)) {
                             case (?highest) {
                                 // Complete with highest bid
-                                await completeOfferInternal(offerId, highest.id, "expiry", ?caller);
+                                completeOfferNow<system>(offerId, highest.id, "expiry", ?caller);
                             };
                             case null {
                                 // No bids - mark as expired
