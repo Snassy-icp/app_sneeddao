@@ -184,6 +184,9 @@ shared (deployer) persistent actor class SneedMon() = this {
   let charge_tiers = Map.new<Principal, [SP.Tier]>();
   var fees_collected_e8s : Nat = 0;
   var fees_withdrawn_e8s : Nat = 0;
+  // charged for checks whose messages are still being handed to Sneed Notifications: they become
+  // collected fees once handed over, or go back to the user (never withdrawable meanwhile)
+  var fees_pending_e8s : Nat = 0;
   var fees_forwarded_e8s : Nat = 0;
   var fee_forwards : Nat = 0;
   var deposits_e8s : Nat = 0;
@@ -571,15 +574,21 @@ shared (deployer) persistent actor class SneedMon() = this {
     let a = acct(u);
     if (a.balance_e8s < price) return false;
     putAcct(u, { a with balance_e8s = a.balance_e8s - price : Nat; charged_e8s = a.charged_e8s + price; checks = a.checks + 1 });
-    fees_collected_e8s += price;
+    fees_pending_e8s += price;
     true;
+  };
+
+  /// A charged check whose messages were handed over: its price is a collected fee now.
+  func settleCheck(price : Nat) {
+    fees_pending_e8s -= Nat.min(price, fees_pending_e8s);
+    fees_collected_e8s += price;
   };
 
   /// A check that could not be carried out on our side (Sneed Notifications unavailable) is refunded.
   func refundCheck(u : Principal, price : Nat) {
     let a = acct(u);
     putAcct(u, { a with balance_e8s = a.balance_e8s + price; charged_e8s = a.charged_e8s - price : Nat; checks = a.checks - 1 : Nat });
-    fees_collected_e8s -= price;
+    fees_pending_e8s -= Nat.min(price, fees_pending_e8s);
   };
 
   func addCharge(u : Principal, e : ChargeEntry, tier : SP.Tier) {
@@ -923,7 +932,8 @@ shared (deployer) persistent actor class SneedMon() = this {
     for (a in Map.vals(accounts)) t += a.balance_e8s;
     t;
   };
-  func feesAvailable() : Nat = fees_collected_e8s - fees_withdrawn_e8s; // never negative: withdrawals are capped by it
+  // withdrawals are capped by it; saturating all the same, so no accounting call can trap on it
+  func feesAvailable() : Nat = if (fees_collected_e8s > fees_withdrawn_e8s) fees_collected_e8s - fees_withdrawn_e8s else 0;
 
   public query ({ caller }) func get_my_balance() : async MyBalance {
     let a = acct(caller);
@@ -1101,7 +1111,7 @@ shared (deployer) persistent actor class SneedMon() = this {
     var paused = 0;
     for (a in Map.vals(accounts)) if (a.paused) paused += 1;
     {
-      icp_ledger = billing.icp_ledger; user_balances_e8s = ub; fees_available_e8s = feesAvailable(); obligations_e8s = ub + feesAvailable();
+      icp_ledger = billing.icp_ledger; user_balances_e8s = ub; fees_available_e8s = feesAvailable(); obligations_e8s = ub + feesAvailable() + fees_pending_e8s;
       fees_collected_e8s; fees_withdrawn_e8s; fees_forwarded_e8s; fee_forwards; deposits_e8s; withdrawals_e8s; accounts = Map.size(accounts); paused_users = paused;
       auto_top_ups = auto_top_ups_n; auto_top_ups_e8s;
     };
@@ -1839,6 +1849,7 @@ shared (deployer) persistent actor class SneedMon() = this {
           updateWatch(c.user, c.key, func(x) = { x with last_check_at = c.prev_check_at });
         } else {
           let text = if (c.groups == 0) "nothing new" else Nat.toText(proposals) # (if (proposals == 1) " proposal" else " proposals") # (if (note == "") ", sent" else ", " # note);
+          settleCheck(c.price);
           addCharge(c.user, { at = now(); target = c.target; every_min = c.every_min; price_e8s = c.price; outcome = text }, c.tier);
           roundCharge(c.user, c.price);
           addEconomics({ cycles_burned = 0; revenue_e8s = c.price; checks = 1; rounds = 0 });
@@ -2391,7 +2402,7 @@ shared (deployer) persistent actor class SneedMon() = this {
   /// anyone has a balance or fees are left to withdraw.
   public shared ({ caller }) func admin_set_billing(b : BillingConfig) : async Result {
     if (not isAdmin(caller)) return #err("Admins only");
-    if (b.icp_ledger != billing.icp_ledger and userBalancesTotal() + feesAvailable() > 0) return #err("Balances are held on the current ledger");
+    if (b.icp_ledger != billing.icp_ledger and userBalancesTotal() + feesAvailable() + fees_pending_e8s > 0) return #err("Balances are held on the current ledger");
     configBlocks<system>(#caller(caller), billingValues(billing), billingValues(b));
     billing := b;
     planRounds<system>();

@@ -95,6 +95,8 @@ shared ({ caller = installer }) persistent actor class SneedGuardian(init : T.In
   stable var max_open_ops_per_caller : Nat = 10;
   // SHA-256 of each staged install's upgrade argument, by op id, so the lists show it without the bytes
   stable var op_arg_hashes = Map.new<Nat, Blob>();
+  // the size of an install argument whose bytes were dropped when its op closed (its hash stays in op_arg_hashes)
+  stable var op_arg_sizes = Map.new<Nat, Nat>();
   // per-caller rate limits (src/RateLimit.mo): admin overrides of RATE_DEFAULTS
   stable var rate_rules : [(Text, RateLimit.Rule)] = [];
   transient let limiter = RateLimit.Limiter();
@@ -110,6 +112,8 @@ shared ({ caller = installer }) persistent actor class SneedGuardian(init : T.In
   private func rateLimited(action : Text) : Text { "Rate limited: too many " # action # " calls; try again in a minute" };
   // an install's upgrade argument: generous for ledger upgrade args (metadata with a logo), far below 1 MiB
   transient let MAX_INSTALL_ARG : Nat = 262_144;
+  // install argument bytes held by all open ops together (non-admin stagers); closed ops keep none
+  transient let MAX_OPEN_ARG_BYTES : Nat = 8_388_608;
   transient let DEFAULT_PAGE : Nat = 50;
   transient let MAX_PAGE : Nat = 100;
   // the old list_ops / list_ops_for return whole ops: stop adding install args past this many bytes
@@ -189,7 +193,25 @@ shared ({ caller = installer }) persistent actor class SneedGuardian(init : T.In
   };
   private func dropChild(id : Principal) { children := Array.filter<T.Child>(children, func(c) { c.canister_id != id }) };
   private func findOp(id : Nat) : ?T.Op { Array.find<T.Op>(ops, func(o) { o.id == id }) };
-  private func putOp(o : T.Op) { ops := Array.map<T.Op, T.Op>(ops, func(x) { if (x.id == o.id) { o } else { x } }) };
+  /// Stores the op. A closed op (cancelled, expired, executed, failed...) keeps only the hash and size
+  /// of its install argument, not the bytes: they are needed only while it can still execute.
+  private func putOp(o0 : T.Op) {
+    let o = switch (o0.state, o0.kind) {
+      case (#pending or #approved(_), _) { o0 };
+      case (_, #install({ hash; arg = ?a })) {
+        if (Map.get(op_arg_hashes, nhash, o0.id) == null) { Map.set(op_arg_hashes, nhash, o0.id, sha256(a)) };
+        Map.set(op_arg_sizes, nhash, o0.id, a.size());
+        { o0 with kind = #install({ hash; arg = null }) };
+      };
+      case _ { o0 };
+    };
+    ops := Array.map<T.Op, T.Op>(ops, func(x) { if (x.id == o.id) { o } else { x } });
+  };
+  /// Changes a child as it is now (after an await, the copy read before it may be stale: its
+  /// policy changed, or it was released). A child no longer registered stays gone.
+  private func updateChild(id : Principal, f : (T.Child) -> T.Child) : ?T.Child {
+    switch (findChild(id)) { case (?c) { let u = f(c); putChild(u); ?u }; case null { null } };
+  };
   private func isApprover(p : Principal) : Bool { has(approvers, p) };
   /// Admins: the listed principals, plus controllers (SNS root for the `sneed_guardian`
   /// deployment, a developer on staging, nobody once blackholed).
@@ -233,13 +255,18 @@ shared ({ caller = installer }) persistent actor class SneedGuardian(init : T.In
     catch (e) { #Err("canister_status failed (is the guardian a controller of " # Principal.toText(id) # "?): " # Error.message(e)) };
   };
   private func refreshChildStatus(c : T.Child) : async* T.Child {
-    switch (await* readStatus(c.canister_id)) {
-      case (#Ok(s)) { let u = { c with status = ?s }; putChild(u); u };
-      case (#Err(e)) {
-        let prev = switch (c.status) { case (?s) { s }; case null { { at = 0; cycles = 0; memory_size = 0; module_hash = null; controllers = []; running = "unknown"; idle_cycles_burned_per_day = 0; freezing_threshold = 0; error = null } } };
-        let u = { c with status = ?{ prev with error = ?e } }; putChild(u); u;
+    let r = await* readStatus(c.canister_id);
+    // only the status changes, on the child as it is now
+    let set = func(x : T.Child) : T.Child {
+      switch (r) {
+        case (#Ok(s)) { { x with status = ?s } };
+        case (#Err(e)) {
+          let prev = switch (x.status) { case (?s) { s }; case null { { at = 0; cycles = 0; memory_size = 0; module_hash = null; controllers = []; running = "unknown"; idle_cycles_burned_per_day = 0; freezing_threshold = 0; error = null } } };
+          { x with status = ?{ prev with error = ?e } };
+        };
       };
     };
+    switch (updateChild(c.canister_id, set)) { case (?u) { u }; case null { set(c) } }; // released meanwhile: not re-added
   };
 
   // ---- the blessed lists ----
@@ -380,7 +407,9 @@ shared ({ caller = installer }) persistent actor class SneedGuardian(init : T.In
     // the base fee exactly as before (members pay the premium fee); the admin or partner price when
     // lower, for the caller paying for itself (a named payer never lends its special price)
     let (fee, tier) : (Nat, T.Tier) = if (child == self()) { (0, #regular) } else {
-      let premium = await* isPremium(who);
+      // the member price only for a member paying for itself, like the special prices: naming a
+      // member as payer doesn't lend their price
+      let premium = who == caller and (await* isPremium(caller));
       let base = if (premium) { premium_op_fee_e8s } else { op_fee_e8s };
       let sp = if (who == caller) { specialFor(caller) } else { { admin = null; partner = null } };
       let (v, t) = SP.lowest(base, null, sp.admin, sp.partner);
@@ -390,6 +419,13 @@ shared ({ caller = installer }) persistent actor class SneedGuardian(init : T.In
     next_op_id += 1;
     // re-check after the awaits above (other stages may have landed meanwhile)
     if (not isAdmin(caller) and openOpsOf(caller) >= max_open_ops_per_caller) { return #Err("you have too many open ops; cancel one or wait for them to close") };
+    dropExpiredArgs();
+    switch (kind) {
+      case (#install({ arg = ?a })) {
+        if (not isAdmin(caller) and openArgBytes() + a.size() > MAX_OPEN_ARG_BYTES) { return #Err("the open ops hold the most upgrade-argument bytes the guardian keeps; try again when some have closed") };
+      };
+      case _ {};
+    };
     ops := Array.append(ops, [op]);
     Map.set(op_price_tiers, nhash, op.id, tier);
     switch (kind) { case (#install({ arg = ?a })) { Map.set(op_arg_hashes, nhash, op.id, sha256(a)) }; case _ {} };
@@ -401,6 +437,17 @@ shared ({ caller = installer }) persistent actor class SneedGuardian(init : T.In
   private func isOpen(o : T.Op) : Bool {
     switch (o.state) { case (#pending or #approved(_)) { Time.now() <= o.staged_at + op_ttl_ns }; case _ { false } };
   };
+  /// Writes back the expiry of ops whose time ran out while they still hold install-argument bytes,
+  /// so those bytes are dropped.
+  private func dropExpiredArgs() {
+    for (o in ops.vals()) { if (argBytes(o) > 0 and not isOpen(o)) { ignore current(o) } };
+  };
+  /// Install-argument bytes held by open ops.
+  private func openArgBytes() : Nat {
+    var n = 0;
+    for (o in ops.vals()) { if (isOpen(o)) { n += argBytes(o) } };
+    n;
+  };
   /// The ops `p` staged that are still open (pending or approved, not expired).
   private func openOpsOf(p : Principal) : Nat {
     var n = 0;
@@ -409,7 +456,7 @@ shared ({ caller = installer }) persistent actor class SneedGuardian(init : T.In
   };
   /// An op with the expiry applied (queries cannot write it back).
   private func viewOp(o : T.Op) : T.Op {
-    if (Time.now() > o.staged_at + op_ttl_ns and (switch (o.state) { case (#pending or #approved(_)) { true }; case _ { false } })) { { o with state = #expired } } else { o };
+    if (Time.now() > o.staged_at + op_ttl_ns and not isExecuting(o.id) and (switch (o.state) { case (#pending or #approved(_)) { true }; case _ { false } })) { { o with state = #expired } } else { o };
   };
   private func argBytes(o : T.Op) : Nat { switch (o.kind) { case (#install({ arg = ?a })) { a.size() }; case _ { 0 } } };
   private func summaryOf(o0 : T.Op) : T.OpSummary {
@@ -419,7 +466,12 @@ shared ({ caller = installer }) persistent actor class SneedGuardian(init : T.In
       case (#install(i)) {
         switch (i.arg) {
           case (?a) { #install({ hash = i.hash; arg_size = ?a.size(); arg_sha256 = ?(switch (Map.get(op_arg_hashes, nhash, o.id)) { case (?h) { h }; case null { sha256(a) } }) }) };
-          case null { #install({ hash = i.hash; arg_size = null; arg_sha256 = null }) };
+          case null {
+            switch (Map.get(op_arg_sizes, nhash, o.id)) {
+              case (?n) { #install({ hash = i.hash; arg_size = ?n; arg_sha256 = Map.get(op_arg_hashes, nhash, o.id) }) }; // dropped when the op closed
+              case null { #install({ hash = i.hash; arg_size = null; arg_sha256 = null }) };
+            };
+          };
         };
       };
       case (#set_policy(p)) { #set_policy(p) };
@@ -458,7 +510,8 @@ shared ({ caller = installer }) persistent actor class SneedGuardian(init : T.In
   /// The op as it stands now: pending and approved ops expire after the ttl.
   private func current(op : T.Op) : T.Op {
     switch (op.state) {
-      case (#pending or #approved(_)) { if (Time.now() > op.staged_at + op_ttl_ns) { let u = { op with state = #expired }; putOp(u); u } else { op } };
+      // an op being executed doesn't expire under it: its execution decides how it ends
+      case (#pending or #approved(_)) { if (Time.now() > op.staged_at + op_ttl_ns and not isExecuting(op.id)) { let u = { op with state = #expired }; putOp(u); u } else { op } };
       case _ { op };
     };
   };
@@ -692,11 +745,11 @@ shared ({ caller = installer }) persistent actor class SneedGuardian(init : T.In
       await ic.install_code({ mode = #upgrade(null); canister_id = c.canister_id; wasm_module = wasm; arg = argBytes; sender_canister_version = null });
     } catch (e) {
       let msg = "install_code failed: " # Error.message(e);
-      putChild({ c with last_upgrade_error = ?msg });
+      ignore updateChild(c.canister_id, func(x) { { x with last_upgrade_error = ?msg } });
       return #Err(msg);
     };
-    let after = await* refreshChildStatus(c);
-    putChild({ after with last_upgrade = ?{ at = Time.now(); from = ?cur; to = hash; by }; last_upgrade_error = null });
+    ignore await* refreshChildStatus(c);
+    ignore updateChild(c.canister_id, func(x) { { x with last_upgrade = ?{ at = Time.now(); from = ?cur; to = hash; by }; last_upgrade_error = null } });
     icrc3_add<system>("guardian_upgrade", [("cid", #Nat(cid)), ("canister", pv(c.canister_id)), ("kind", #Text(kindText(c.kind))), ("from", #Blob(cur)), ("to", #Blob(hash)), ("by", #Text(by)), ("reconfigure", #Text(debug_show(reconfigure)))]);
     logText(cid, "info", "upgraded " # kindText(c.kind) # " " # Principal.toText(c.canister_id) # " " # hex(cur) # " -> " # hex(hash) # " (" # by # ")");
     #Ok;
@@ -727,7 +780,7 @@ shared ({ caller = installer }) persistent actor class SneedGuardian(init : T.In
             case (?h) {
               switch (nextBlessed(kind, h)) {
                 case (?next) {
-                  switch (await* upgradeChild(c, next, null, "auto", newCid())) { case (#Ok) { n += 1 }; case (#Err(e)) { putChild({ c with last_upgrade_error = ?e }) } };
+                  switch (await* upgradeChild(c, next, null, "auto", newCid())) { case (#Ok) { n += 1 }; case (#Err(e)) { ignore updateChild(c.canister_id, func(x) { { x with last_upgrade_error = ?e } }) } };
                 };
                 case null {};
               };
@@ -815,7 +868,7 @@ shared ({ caller = installer }) persistent actor class SneedGuardian(init : T.In
   public query func list_children() : async [T.Child] { children };
   /// Children of one ledger: the ledger, its index, its archives.
   public query func get_suite(ledger : Principal) : async [T.Child] { Array.filter<T.Child>(children, func(c) { c.canister_id == ledger or c.suite == ?ledger }) };
-  public query func get_op(id : Nat) : async ?T.Op { switch (findOp(id)) { case (?o) { ?(if (Time.now() > o.staged_at + op_ttl_ns and (o.state == #pending or (switch (o.state) { case (#approved(_)) { true }; case _ { false } }))) { { o with state = #expired } } else { o }) }; case null { null } } };
+  public query func get_op(id : Nat) : async ?T.Op { switch (findOp(id)) { case (?o) { ?viewOp(o) }; case null { null } } };
   /// Ops, newest first; `open` keeps only pending and approved ones. At most 100 (`limit` 0 = 50),
   /// and fewer when install arguments pass about 1.5 MB; list_op_summaries pages without the bytes.
   public query func list_ops(open : Bool, limit : Nat) : async [T.Op] {

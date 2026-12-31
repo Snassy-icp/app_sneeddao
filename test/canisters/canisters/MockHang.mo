@@ -29,6 +29,10 @@ persistent actor class MockHang() {
   public shared func icrc1_balance_of(_a : Account) : async Nat { await* wait(); 1_000_000_000 };
 
   // ---- test helpers ----
+  // Sneed Notifications shape (sneed_mon): answers no results once released, as if it took none
+  public type NotifyInput = { user : Principal; topic : Text; title : Text; body : Text; link : ?Text; dedupe : ?Text; sponsored : Bool };
+  public type NotifyResult = { #ok : { id : Nat; deliveries : Nat; deduplicated : Bool }; #err : { #not_registered; #unknown_topic; #not_allowed; #rate_limited; #no_funds; #invalid : Text } };
+  public shared func notify_batch(_ : [NotifyInput]) : async [NotifyResult] { await* wait(); [] };
   public shared func release() : async () { hanging := false };
   public shared func hang() : async () { hanging := true };
   public query func stats() : async { calls : Nat; spins : Nat; hanging : Bool } { { calls; spins; hanging } };
