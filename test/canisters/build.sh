@@ -531,6 +531,17 @@ git archive "$ATT_PREIDLE_COMMIT" src | tar -x -C "$PREV_SRC"
 "$MOC" $PKGS --enhanced-orthogonal-persistence "$PREV_SRC/src/sneed_attestations/main.mo" -o "$OUT/sneed_attestations_preidle.wasm" 2>&1 | grep -i "error" | head -5 || true
 test -s "$OUT/sneed_attestations_preidle.wasm"
 rm -rf "$PREV_SRC"
+# sneed_attestations before the hardening (out-of-range governance timestamps, the expected hash
+# from unlisted builders, set_known_builders unthrottled, the global caps): main at c17c1538, for
+# the fail-before run (ATT_WASM=sneed_attestations_before npx vitest run tests/attestations-hardening.test.js)
+ATT_BEFORE_COMMIT=c17c1538
+echo "== sneed_attestations at $ATT_BEFORE_COMMIT (moc, EOP, sneed_attestations_before)"
+PREV_SRC="$(mktemp -d)"
+git archive "$ATT_BEFORE_COMMIT" src | tar -x -C "$PREV_SRC"
+# shellcheck disable=SC2086
+"$MOC" $PKGS --enhanced-orthogonal-persistence "$PREV_SRC/src/sneed_attestations/main.mo" -o "$OUT/sneed_attestations_before.wasm" 2>&1 | grep -i "error" | head -5 || true
+test -s "$OUT/sneed_attestations_before.wasm"
+rm -rf "$PREV_SRC"
 # sneed_mon before the idle fix (a recurring round timer every interval_s, even with nothing to watch
 # or admin-paused; main at c80882bd, its source unchanged since cf2afe95, what staging runs), for
 # mon-timers.test.js: the upgrade with keep from it, and the fail-before run of its idle-cost test

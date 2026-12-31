@@ -14,7 +14,7 @@ An on-chain record of who rebuilt what for each step of a governance proposal (S
 
 ## Authentication
 - The caller of `attest` is the builder: the IC's signature on the call is the attestation. The anonymous principal is refused. Attestations are public, with your principal: nothing here is anonymous.
-- `set_known_builders` takes effect only for the calling governance canister's own list (an SNS: by a generic nervous system function proposal; validator `validate_set_known_builders`). It changes highlighting only, never what is recorded.
+- `set_known_builders` takes effect only for the calling governance canister's own list (an SNS: by a generic nervous system function proposal; validator `validate_set_known_builders`). It changes highlighting, never what is recorded, with one exception: for a proposal that names no module hash, the live module is compared with the hash the DAO's known builders agree on. Setting the same list again changes nothing; changes are rate limited per caller.
 - `admin_*` methods: canister controllers only, for maintenance (pause, caps, rechecks). No method alters or removes an attestation.
 
 ## Quick start (casual: one call)
@@ -30,7 +30,7 @@ An on-chain record of who rebuilt what for each step of a governance proposal (S
 
 ## Fees, transfers and irreversible actions
 - No fees, no tokens. An attestation is permanent: it stays in the public ICRC-3 log even when a newer one replaces it.
-- Limits: per-builder rate limits (`get_rate_limits`), text and blob caps (`get_limits`), at most `max_builders_per_subject` builders per subject (the DAO's known builders are always admitted), `max_versions_per_builder` versions kept in state (`get_config`).
+- Limits: per-builder rate limits (`get_rate_limits`), text and blob caps (`get_limits`), at most `max_builders_per_subject` builders per subject (the DAO's known builders are always admitted), `max_versions_per_builder` versions kept in state (`get_config`). The last tenth of `max_subjects` and `max_attestations` is kept for the DAOs' known builders and the controllers.
 
 ## Asynchronous lifecycle and polling
 - The registry watches only proposals with at least one attestation. A timer that runs only when something is due (`get_timer_status`) reads each one through its adapter (SNS `get_proposal`; ONS/SONS `get_proposal_upgrade_steps`, OhShii's published interface (PR #20)): hourly while voting is open, every 5 minutes once adopted, until every step is final. At most 3 calls are in flight, and calls billed to a DAO stay within `calls_per_hour_per_dao`, with back-off when over (`get_call_budget`).

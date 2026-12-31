@@ -154,7 +154,9 @@ get_builder : query (Principal) -> async ?BuilderProfile;
 
 Sneed Hub would show it on the proposal page and in proposal lists: "✅ 3 builders reproduced · ✅ live module matches",
 each builder clickable. **Which builders a DAO trusts is the DAO's choice:** a per-DAO list of known builders, set by that
-DAO's governance, decides only how a frontend highlights them, never what gets recorded.
+DAO's governance, decides how a frontend highlights them, never what gets recorded. One exception: when a proposal
+names no module hash, the live module is compared with the hash the DAO's known builders agree on, and with nothing
+when none of them attested (anyone can attest, so other builders' hashes never decide a check).
 
 ## Calls to other DAOs' canisters
 

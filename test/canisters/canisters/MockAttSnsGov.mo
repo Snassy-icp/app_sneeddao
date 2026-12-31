@@ -147,6 +147,20 @@ persistent actor class MockAttSnsGov() = this {
 
   public func set_fail_reads(f : Bool) : async () { fail_reads := f };
 
+  /// Creation time, voting period and wait-for-quiet deadline as given (any Nat64, as a governance
+  /// canister that is not an SNS could answer).
+  public func set_times(id : Nat64, creation : Nat64, period : Nat64, deadline : ?Nat64) : async () {
+    switch (get(id)) {
+      case (?p) put(id, { p with proposal_creation_timestamp_seconds = creation; initial_voting_period_seconds = period; wait_for_quiet_state = switch deadline { case (?d) ?{ current_deadline_timestamp_seconds = d }; case null null } });
+      case null {};
+    };
+  };
+
+  /// Replaces the payload rendering (e.g. one the registry can't find a hash in).
+  public func set_rendering(id : Nat64, r : Text) : async () {
+    switch (get(id)) { case (?p) put(id, { p with payload_text_rendering = ?r }); case null {} };
+  };
+
   /// Installs code into a canister this mock controls. Returns the error text on failure.
   public func install(canister_id : Principal, wasm : Blob, mode : { #install; #reinstall; #upgrade }) : async ?Text {
     let m : InstallMode = switch mode { case (#install) #install; case (#reinstall) #reinstall; case (#upgrade) #upgrade(null) };

@@ -109,6 +109,8 @@ shared (deployer) persistent actor class SneedAttestations() = this {
     ("attest", { capacity = 30; per_minute = 5 }),
     ("new_subject", { capacity = 20; per_minute = 1 }), // attestations that open a new subject
     ("profile", { capacity = 5; per_minute = 1 }),
+    // set_known_builders: called by governance canisters, so the ingress guard never sees it
+    ("known_builders", { capacity = 3; per_minute = 1 }),
   ];
 
   // ---------------------------------------------------------------------------------------------
@@ -482,6 +484,20 @@ shared (deployer) persistent actor class SneedAttestations() = this {
     case null false;
   };
 
+  /// Whether `b` is a known builder of any DAO.
+  func isKnownAnywhere(b : Principal) : Bool {
+    for (g in Map.vals(govs)) switch (g.known) {
+      case (?k) if (Array.find<KnownBuilder>(k.builders, func(x) = x.builder == b) != null) return true;
+      case null {};
+    };
+    false;
+  };
+
+  /// The share of a global cap open to everyone. The last tenth is kept for the controllers and
+  /// the DAOs' known builders, so spam from fresh principals can't lock out the builders a DAO
+  /// trusts.
+  func openPart(cap : Nat) : Nat = cap - cap / 10;
+
   func subjectGovernance(s : Subject) : ?Principal = switch s { case (#proposal(p)) ?p.governance; case (#release _) null };
 
   /// Start watching right away (a second after an attestation or a recheck, as before) instead of
@@ -498,22 +514,32 @@ shared (deployer) persistent actor class SneedAttestations() = this {
     let key = subjectKey(a.subject);
     let gov = subjectGovernance(a.subject);
     let known = switch gov { case (?g) isKnown(g, caller); case null false };
-    let rec = switch (Map.get(subjects, Map.thash, key)) {
-      case (?r) r;
+    let existing = Map.get(subjects, Map.thash, key);
+    let prev = switch existing { case (?r) Option.get(Map.get(r.by_builder, Map.phash, caller), []); case null [] };
+    // every refusal comes before anything is stored (a refused attestation leaves no empty subject)
+    switch existing {
+      case (?r) if (prev.size() == 0 and Map.size(r.by_builder) >= config.max_builders_per_subject and not known) {
+        return #err("This subject has attestations from " # Nat.toText(Map.size(r.by_builder)) # " builders, the maximum (known builders of the DAO are still admitted)");
+      };
       case null {
         if (Map.size(subjects) >= config.max_subjects) return #err("The registry holds its maximum number of subjects; ask its controllers");
+        if (Map.size(subjects) >= openPart(config.max_subjects) and not known and not isController(caller)) return #err("The registry is nearly full: its remaining room for new subjects is kept for the DAOs' known builders; ask its controllers");
+      };
+    };
+    if (attestations_stored >= config.max_attestations and prev.size() < config.max_versions_per_builder) {
+      return #err("The registry holds its maximum number of attestations; ask its controllers");
+    };
+    if (attestations_stored >= openPart(config.max_attestations) and prev.size() < config.max_versions_per_builder and not known and not isController(caller)) {
+      return #err("The registry is nearly full: its remaining room for attestations is kept for the DAOs' known builders; ask its controllers");
+    };
+    let rec = switch existing {
+      case (?r) r;
+      case null {
         if (not rateTake(caller, "new_subject")) return #err("Rate limited: too many new subjects, try again later");
         let r : SubjectRec = { subject = a.subject; created_at = now(); by_builder = Map.new<Principal, [Attestation]>() };
         Map.set(subjects, Map.thash, key, r);
         r;
       };
-    };
-    let prev = Option.get(Map.get(rec.by_builder, Map.phash, caller), []);
-    if (prev.size() == 0 and Map.size(rec.by_builder) >= config.max_builders_per_subject and not known) {
-      return #err("This subject has attestations from " # Nat.toText(Map.size(rec.by_builder)) # " builders, the maximum (known builders of the DAO are still admitted)");
-    };
-    if (attestations_stored >= config.max_attestations and prev.size() < config.max_versions_per_builder) {
-      return #err("The registry holds its maximum number of attestations; ask its controllers");
     };
 
     let id = attestations_ever;
@@ -596,7 +622,10 @@ shared (deployer) persistent actor class SneedAttestations() = this {
     if (not textOk(p.name, 1, MAX_NAME)) return #err("name must be 1-" # Nat.toText(MAX_NAME) # " characters");
     if (not IngressGuard.optText(p.contact, MAX_URL) or not IngressGuard.optText(p.repo, MAX_URL)) return #err("contact and repo: at most " # Nat.toText(MAX_URL) # " characters");
     if (not IngressGuard.optText(p.description, MAX_DESCRIPTION)) return #err("description: at most " # Nat.toText(MAX_DESCRIPTION) # " characters");
-    if (not Map.has(builders, Map.phash, caller) and Map.size(builders) >= config.max_subjects) return #err("The registry holds its maximum number of builders");
+    if (not Map.has(builders, Map.phash, caller)) {
+      if (Map.size(builders) >= config.max_subjects) return #err("The registry holds its maximum number of builders");
+      if (Map.size(builders) >= openPart(config.max_subjects) and not isController(caller) and not isKnownAnywhere(caller)) return #err("The registry is nearly full: its remaining room for builder profiles is kept for the DAOs' known builders; ask its controllers");
+    };
     switch (Map.get(builders, Map.phash, caller)) {
       case (?r) { r.profile := ?p; r.updated_at := now() };
       case null { let pr : ProfileRec = { var profile = ?p; var updated_at = now(); var attestations = 0 }; Map.set(builders, Map.phash, caller, pr) };
@@ -663,6 +692,14 @@ shared (deployer) persistent actor class SneedAttestations() = this {
   /// a refusal, so governance marks the proposal failed.
   public shared ({ caller }) func set_known_builders(args : SetKnownBuildersArgs) : async Text {
     let text = switch (checkKnown(caller, args)) { case (#ok(t)) t; case (#err(e)) Debug.trap(e) };
+    // the same list again changes nothing and writes no block
+    switch (Map.get(govs, Map.phash, caller)) {
+      case (?r) switch (r.known) { case (?k) if (k.builders == args.builders) return text # "\n(unchanged)"; case null {} };
+      case null {};
+    };
+    // only canisters reach this method (the ingress guard refuses it), and each change is a log
+    // block: limited per caller like the other writes
+    if (not rateTake(caller, "known_builders")) Debug.trap("Rate limited: the known-builders list was changed too often, try again in a minute");
     let g = govRec(caller);
     if (g.known == null) known_lists += 1;
     let index = block("known_builders", caller, [
@@ -747,13 +784,14 @@ shared (deployer) persistent actor class SneedAttestations() = this {
     false;
   };
 
-  /// The hash a wasm step's live module is compared with: the proposal's, else the one all its
-  /// builders read (when they agree).
+  /// The hash a wasm step's live module is compared with: the proposal's, else the one the DAO's
+  /// known builders read (when they agree). Builders the DAO doesn't list never decide it: anyone
+  /// can attest, so their hashes could otherwise make a check pass or keep it from running.
   func expectedHash(t : Tracked, s : ProposalStep) : ?Blob {
     switch (s.artifact) { case (#wasm(w)) switch (w.module_hash) { case (?h) return ?h; case null {} }; case _ return null };
     var h : ?Blob = null;
     for (a in newest(subjectKey(#proposal({ governance = t.governance; proposal_id = t.proposal_id; step = s.index }))).vals()) {
-      switch (a.artifact) {
+      if (isKnown(t.governance, a.builder)) switch (a.artifact) {
         case (#wasm(w)) switch h { case null h := ?w.proposed_sha256; case (?x) if (x != w.proposed_sha256) return null };
         case _ {};
       };
@@ -778,8 +816,9 @@ shared (deployer) persistent actor class SneedAttestations() = this {
 
   // ---- processing replies ----
 
+  /// A read that failed. The attempt was already counted when the read was sent (see run), so a
+  /// reply whose processing traps still counts as a failure.
   func readFailed(t : Tracked, m : Text) {
-    t.failures += 1;
     t.read_error := ?clip("cannot read proposal: " # m, MAX_ERROR_TEXT);
     t.next_at := now() + backoff(t.failures);
     call_errors += 1;
@@ -898,7 +937,8 @@ shared (deployer) persistent actor class SneedAttestations() = this {
         let r = SnsGov.read(p, g.fns, nowS());
         switch (r.needs_functions) {
           case (?_) if (g.fns == null or now() - g.fns_at >= FNS_FRESH_NS) {
-            // learn the function's target first, then read again
+            // learn the function's target first, then read again (not a failed read)
+            if (t.failures > 0) t.failures -= 1;
             g.fns_wanted := true;
             t.next_at := now();
             return;
@@ -1139,14 +1179,19 @@ shared (deployer) persistent actor class SneedAttestations() = this {
 
     // 5. proposal reads that are due: first those a known builder of the DAO attested (so spam
     //    attestations can't starve them of the DAO's budget), then the rest
+    let giveUp = Buffer.Buffer<Tracked>(0);
     for (knownFirst in [true, false].vals()) label reads for (k in Map.keys(active)) {
       if (not room()) break reads;
       switch (Map.get(proposals, Map.thash, k)) {
         case (?t) if (not t.reads_done and t.next_at <= t0 and hasKnownAttestation(t) == knownFirst) {
           let g = govRec(t.governance);
           if (g.fns_wanted) {} // wait for the function list
+          else if (t.failures >= config.max_read_failures) giveUp.add(t) // stopped after the loop (it leaves `active`)
           else if (budgetTake(g, "proposal read")) {
-            t.next_at := t0 + backoff(t.failures + 1); // until the reply arrives
+            // counted now, and committed at the await below: if processing the reply traps, the
+            // attempt still counts, so the read backs off and stops instead of being retried forever
+            t.failures += 1;
+            t.next_at := t0 + backoff(t.failures); // until the reply arrives
             try {
               switch (g.kind) {
                 case (?#sns) { fSns.add((k, (with timeout = CALL_TIMEOUT) snsGov(t.governance).get_proposal({ proposal_id = ?{ id = t.proposal_id } }))); countCall("sns.get_proposal") };
@@ -1160,6 +1205,8 @@ shared (deployer) persistent actor class SneedAttestations() = this {
         case null {};
       };
     };
+
+    for (t in giveUp.vals()) if (t.watch == #watching) stop(t, "cannot read proposal after " # Nat.toText(t.failures) # " attempts (the replies could not be processed)");
 
     // ---- the replies ----
     for (fut in fRoots.vals()) {
@@ -1218,7 +1265,7 @@ shared (deployer) persistent actor class SneedAttestations() = this {
                 try { processSns(k, await (with timeout = CALL_TIMEOUT) snsGov(t.governance).get_proposal({ proposal_id = ?{ id = t.proposal_id } })) } catch (e2) {
                   readFailed(t, "neither get_proposal_upgrade_steps (" # clip(m1, 200) # ") nor SNS get_proposal (" # clip(Error.message(e2), 200) # ") answered");
                 };
-              } else t.next_at := now();
+              } else { if (t.failures > 0) t.failures -= 1; t.next_at := now() }; // waits for budget: not a failed read
             };
           };
         };

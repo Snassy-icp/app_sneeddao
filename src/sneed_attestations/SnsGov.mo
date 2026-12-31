@@ -153,6 +153,10 @@ module {
     needs_functions : ?Nat64; // a GNSF proposal whose function's target this adapter doesn't know yet
   };
 
+  /// a + b, capped at the largest Nat64: the numbers come from the governance canister being read,
+  /// which may be anyone's, and an overflow would trap the registry's work run after its await
+  public func addSat(a : Nat64, b : Nat64) : Nat64 = if (a > 18_446_744_073_709_551_615 - b) 18_446_744_073_709_551_615 else a + b;
+
   func execution(p : ProposalData, nowS : Nat64) : (T.Execution, Text) {
     if (p.executed_timestamp_seconds > 0) return (#executed(p.executed_timestamp_seconds), "executed");
     if (p.failed_timestamp_seconds > 0) {
@@ -160,7 +164,7 @@ module {
       return (#failed({ at = p.failed_timestamp_seconds; error = e }), "failed");
     };
     if (p.decided_timestamp_seconds == 0) return (#pending, "open");
-    if (nowS > p.decided_timestamp_seconds + DECIDED_NOT_EXECUTED_S) return (#not_executed, "rejected");
+    if (nowS > addSat(p.decided_timestamp_seconds, DECIDED_NOT_EXECUTED_S)) return (#not_executed, "rejected");
     (#in_progress, "adopted");
   };
 
@@ -169,7 +173,7 @@ module {
     let (exec, status) = execution(p, nowS);
     let deadline_s = ?(switch (p.wait_for_quiet_state) {
       case (?w) w.current_deadline_timestamp_seconds;
-      case null p.proposal_creation_timestamp_seconds + p.initial_voting_period_seconds;
+      case null addSat(p.proposal_creation_timestamp_seconds, p.initial_voting_period_seconds);
     });
     let executed_at = if (p.executed_timestamp_seconds > 0) ?p.executed_timestamp_seconds else null;
     let action = switch (p.proposal) { case (?pr) pr.action; case null null };
