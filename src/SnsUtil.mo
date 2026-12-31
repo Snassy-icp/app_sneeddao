@@ -32,37 +32,28 @@ module SnsUtility {
         get_owners_for_neurons(await get_hotkey_neurons(sns_governance_canister_id, hotkey));
     };    
 
-    // Reachable neurons are the neurons that are reachable via the hotkey.
-    // Take all the neurons returned by list_neurons for the hotkey. These are the neurons the hotkey has direct access to. 
-    // Then find the owners for all those neurons and call list_neurons for each owner. Add neurons that have not been seen yet to the result set.
+    // The neurons a principal may act for: those it is itself listed on (any permission), as
+    // list_neurons(of_principal) returns them, all pages (at most 10 x 100). Neurons it is not
+    // listed on are never included: who "owns" a neuron cannot be told from its permission list
+    // (anyone may list any principal, with any permissions, on a neuron of their own).
     public func get_reachable_neurons(sns_governance_canister_id : Principal, hotkey : Principal) : async [SnsTypes.Neuron] {
-
-        let hotkey_neurons = await get_hotkey_neurons(sns_governance_canister_id, hotkey);
-        let hotkey_neurons_owners = get_owners_for_neurons(hotkey_neurons);
-
+        let sns_gov_canister = get_sns_governance_canister(sns_governance_canister_id);
         let reachable_neurons = HashMap.HashMap<Blob, SnsTypes.Neuron>(10, Blob.equal, Blob.hash);
-
-        for (neuron in hotkey_neurons.vals()) {
-            switch (neuron.id) {
-                case (null) { };
-                case (?neuron_id) {
-                    reachable_neurons.put(neuron_id.id, neuron);
-                };
-            };
-        };
-
-        for (owner in hotkey_neurons_owners.vals()) {
-            let owner_neurons = await get_hotkey_neurons(sns_governance_canister_id, owner);
-            for (neuron in owner_neurons.vals()) {
+        var start : ?SnsTypes.NeuronId = null;
+        var pages = 0;
+        label paging while (pages < 10) {
+            let result = await sns_gov_canister.list_neurons({ of_principal = ?hotkey; limit = 100; start_page_at = start });
+            for (neuron in result.neurons.vals()) {
                 switch (neuron.id) {
                     case (null) { };
-                    case (?neuron_id) {
-                        reachable_neurons.put(neuron_id.id, neuron);
-                    };
+                    case (?neuron_id) { reachable_neurons.put(neuron_id.id, neuron) };
                 };
             };
+            pages += 1;
+            if (result.neurons.size() < 100) break paging;
+            start := result.neurons[result.neurons.size() - 1].id;
+            if (start == null) break paging;
         };
-
         Iter.toArray(reachable_neurons.vals());
     };
 

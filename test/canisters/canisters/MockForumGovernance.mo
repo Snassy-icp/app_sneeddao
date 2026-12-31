@@ -121,6 +121,17 @@ persistent actor MockForumGovernance {
     });
     neurons := Array.append(neurons, more);
   };
+  /// A neuron with exactly these principals and permission types, in this order (decoy tests).
+  public shared func add_neuron_with_permissions(id : Blob, perms : [(Principal, [Int32])], stake_e8s : Nat64, dissolve_delay_seconds : Nat64) : async () {
+    let n : Neuron = {
+      id = ?{ id }; staked_maturity_e8s_equivalent = null;
+      permissions = Array.map<(Principal, [Int32]), NeuronPermission>(perms, func((p, t)) { { principal = ?p; permission_type = t } });
+      maturity_e8s_equivalent = 0; cached_neuron_stake_e8s = stake_e8s; created_timestamp_seconds = 0; source_nns_neuron_id = null;
+      auto_stake_maturity = null; aging_since_timestamp_seconds = 0; dissolve_state = ?#DissolveDelaySeconds(dissolve_delay_seconds);
+      voting_power_percentage_multiplier = 100; vesting_period_seconds = null; disburse_maturity_in_progress = []; followees = []; neuron_fees_e8s = 0;
+    };
+    neurons := Array.append(Array.filter<Neuron>(neurons, func(x) { x.id != ?{ id } }), [n]);
+  };
   public shared func set_stake(id : Blob, stake_e8s : Nat64) : async () {
     neurons := Array.map<Neuron, Neuron>(neurons, func(n) { if (n.id == ?{ id }) { { n with cached_neuron_stake_e8s = stake_e8s } } else { n } });
   };
