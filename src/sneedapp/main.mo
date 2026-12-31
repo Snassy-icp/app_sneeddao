@@ -89,6 +89,19 @@ shared (deployer) persistent actor class IcpNeuronManagerFactory() = this {
     };
     func lockPayment(p: Principal) { paymentLocks.put(p, ()) };
     func unlockPayment(p: Principal) { paymentLocks.delete(p) };
+
+    // A mint's publisher share sits in the revenue subaccount while the mint runs (it is moved
+    // back if the mint fails): until the mint ends it is reserved there, and withdrawals take
+    // only what is above the reserves. Transient like paymentLocks: no mint survives an upgrade.
+    transient var revenueReserved = HashMap.HashMap<Blob, Nat>(10, Blob.equal, Blob.hash);
+    func reservedIn(sub: Blob): Nat { switch (revenueReserved.get(sub)) { case (?n) { n }; case null { 0 } } };
+    func reserveRevenue(sub: Blob, amount: Nat) { revenueReserved.put(sub, reservedIn(sub) + amount) };
+    func releaseRevenue(sub: Blob, amount: Nat) {
+        let left = reservedIn(sub) - Nat.min(amount, reservedIn(sub));
+        if (left == 0) { revenueReserved.delete(sub) } else { revenueReserved.put(sub, left) };
+    };
+    /// A revenue subaccount's balance less what running mints reserve in it.
+    func withdrawable(sub: Blob, balance: Nat): Nat { balance - Nat.min(reservedIn(sub), balance) };
     
     // Current manager version (set by admin when uploading WASM)
     var currentVersion: T.Version = { major = 0; minor = 0; patch = 0 };
@@ -3772,6 +3785,7 @@ shared (deployer) persistent actor class IcpNeuronManagerFactory() = this {
         var cyclesTx: Nat = 0;
         var pubTx: ?(Nat, T.Account) = null;
         var daoTx: ?(Nat, T.Account) = null;
+        var reservedShare: ?(Blob, Nat) = null; // the publisher share held while this mint runs
         let what = func(price: Nat64): [(Text, T3.Value)] {
             [("ver", mintVer), ("price_e8s", n64(price)), ("price_tier", #Text(SpecialPrices.tierText(priceTier)))];
         };
@@ -3906,7 +3920,7 @@ shared (deployer) persistent actor class IcpNeuronManagerFactory() = this {
                         let stuck = await* refundPayment(caller, appId, userSubaccount, [(null, cyclesLeg)], what(applicableFeeE8s), [cyclesTx], "Failed to transfer publisher share", null);
                         return #Err(#TransferFailed(paymentAbortMessage("Failed to transfer publisher share", stuck)));
                     };
-                    case (#Ok(b)) { pubTx := ?(b, pubTo) };
+                    case (#Ok(b)) { pubTx := ?(b, pubTo); reserveRevenue(revSubaccount, Nat64.toNat(publisherShare)); reservedShare := ?(revSubaccount, Nat64.toNat(publisherShare)) };
                 };
             };
             let internalMoves: [(?Blob, Nat64)] = [(?revSubaccount, publisherShare), (null, cyclesLeg)];
@@ -3955,6 +3969,8 @@ shared (deployer) persistent actor class IcpNeuronManagerFactory() = this {
             newId;
             } finally {
                 unlockPayment(caller);
+                // the mint ended (delivered, or its payment moved back): the share is no longer held
+                switch (reservedShare) { case (?(sub, amt)) { releaseRevenue(sub, amt) }; case null {} };
             };
         } else {
             // Payment turned off by an admin: the factory pays the cycles
@@ -4005,18 +4021,18 @@ shared (deployer) persistent actor class IcpNeuronManagerFactory() = this {
 
     public func getPublisherRevenueBalance(publisherId: Nat): async Nat {
         let sub = publisherRevenueSubaccount(publisherId);
-        await ledger.icrc1_balance_of({
+        withdrawable(sub, await ledger.icrc1_balance_of({
             owner = Principal.fromActor(this);
             subaccount = ?sub;
-        });
+        }));
     };
 
     public func getAppRevenueBalance(publisherId: Nat, numericAppId: Nat): async Nat {
         let sub = appRevenueSubaccount(publisherId, numericAppId);
-        await ledger.icrc1_balance_of({
+        withdrawable(sub, await ledger.icrc1_balance_of({
             owner = Principal.fromActor(this);
             subaccount = ?sub;
-        });
+        }));
     };
 
     public query func getPublisherRevenueSubaccount(publisherId: Nat): async Blob {
@@ -4047,8 +4063,10 @@ shared (deployer) persistent actor class IcpNeuronManagerFactory() = this {
             owner = Principal.fromActor(this);
             subaccount = ?sub;
         });
-        if (balance <= fee) { return #Err("Insufficient balance to cover transfer fee") };
-        let withdrawAmount = balance - fee;
+        // a running mint's publisher share is not the publisher's yet
+        let available = withdrawable(sub, balance);
+        if (available <= fee) { return #Err(if (available < balance) { "Insufficient balance to cover transfer fee (a mint in progress holds part of it)" } else { "Insufficient balance to cover transfer fee" }) };
+        let withdrawAmount = available - fee;
         let result = await ledger.icrc1_transfer({
             to = publisher.defaultPaymentAccount;
             fee = ?fee;
@@ -4088,8 +4106,10 @@ shared (deployer) persistent actor class IcpNeuronManagerFactory() = this {
             owner = Principal.fromActor(this);
             subaccount = ?sub;
         });
-        if (balance <= fee) { return #Err("Insufficient balance to cover transfer fee") };
-        let withdrawAmount = balance - fee;
+        // a running mint's publisher share is not the publisher's yet
+        let available = withdrawable(sub, balance);
+        if (available <= fee) { return #Err(if (available < balance) { "Insufficient balance to cover transfer fee (a mint in progress holds part of it)" } else { "Insufficient balance to cover transfer fee" }) };
+        let withdrawAmount = available - fee;
         let result = await ledger.icrc1_transfer({
             to = dest;
             fee = ?fee;

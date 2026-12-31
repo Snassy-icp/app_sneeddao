@@ -563,6 +563,16 @@ git archive "$MON_BEFORE_COMMIT" src | tar -x -C "$PREV_SRC"
 "$MOC" $PKGS --enhanced-orthogonal-persistence "$PREV_SRC/src/sneed_mon/main.mo" -o "$OUT/sneed_mon_before.wasm" 2>&1 | grep -i "error" | head -5 || true
 test -s "$OUT/sneed_mon_before.wasm"
 rm -rf "$PREV_SRC"
+# sneedapp before the publisher-share reserve (a withdrawal during a mint): main at 200edfb9, for the
+# fail-before run (SNEEDAPP_WASM=sneedapp_before npx vitest run tests/sneedapp-escrow.test.js)
+SNEEDAPP_BEFORE_COMMIT=200edfb9
+echo "== sneedapp at $SNEEDAPP_BEFORE_COMMIT (moc, sneedapp_before)"
+PREV_SRC="$(mktemp -d)"
+git archive "$SNEEDAPP_BEFORE_COMMIT" src | tar -x -C "$PREV_SRC"
+# shellcheck disable=SC2086
+"$MOC" $PKGS "$PREV_SRC/src/sneedapp/main.mo" -o "$OUT/sneedapp_before.wasm" 2>&1 | grep -i "error" | head -5 || true
+test -s "$OUT/sneedapp_before.wasm"
+rm -rf "$PREV_SRC"
 # sneed_mon before the idle fix (a recurring round timer every interval_s, even with nothing to watch
 # or admin-paused; main at c80882bd, its source unchanged since cf2afe95, what staging runs), for
 # mon-timers.test.js: the upgrade with keep from it, and the fail-before run of its idle-cost test
