@@ -62,8 +62,34 @@ async function cycleAll(ids, max = 80) {
 }
 
 const txt = (p) => p.toText();
-const sortedBalances = async (id) => (await as(id).get_all_user_balances())
-  .map(([o, bs]) => [txt(o), bs.map(([t, n]) => [txt(t), n]).sort()]).sort(([a], [b]) => a.localeCompare(b));
+/// Per principal, what it is owed: its principal balance plus, on the new code (rewards accrue to
+/// neurons), the balances of the neurons the fixture attributes to it (`ownerOfHex`: neuron id hex
+/// -> owner Principal). So the production code and the new code compare owner by owner.
+let ownerOfHex = () => null;
+async function neuronBalancesAll(id) {
+  const r = as(id);
+  let first;
+  try { first = await r.get_neuron_balances_page(0n, 2000n); } catch (e) { return []; } // the production code has none
+  const out = [...first.balances];
+  for (let s = 2000n; s < first.total; s += 2000n) out.push(...(await r.get_neuron_balances_page(s, 2000n)).balances);
+  return out;
+}
+const sortedBalances = async (id) => {
+  const m = new Map();
+  const add = (o, t, n) => {
+    if (n === 0n) return;
+    const row = m.get(o) ?? new Map();
+    row.set(t, (row.get(t) ?? 0n) + n);
+    m.set(o, row);
+  };
+  for (const [o, bs] of await as(id).get_all_user_balances()) for (const [t, n] of bs) add(txt(o), txt(t), n);
+  for (const [nidBytes, bs] of await neuronBalancesAll(id)) {
+    const owner = ownerOfHex(hex(nidBytes));
+    if (!owner) throw new Error(`no fixture owner for neuron ${hex(nidBytes)}`);
+    for (const [t, n] of bs) add(txt(owner), txt(t), n);
+  }
+  return [...m.entries()].map(([o, row]) => [o, [...row.entries()].sort()]).sort(([a], [b]) => a.localeCompare(b));
+};
 /// every user distribution event, without its timestamp, in a stable order
 async function userEvents(id) {
   const r = as(id);
@@ -134,6 +160,8 @@ describe('the same results as the old full scans (import path, production code s
   };
   let ref, sut, now;
   const ids = () => [ref, sut];
+  // the owner the RLL attributes each neuron to (neuron 7: no owner permission, its only principal erin)
+  const fixtureOwners = new Map(Array.from({ length: N }, (_, i) => [hex(nid(i)), i === 7 ? erin : ownerOf(i)]));
 
   async function compare(label) {
     expect(await sortedBalances(sut), label).toEqual(await sortedBalances(ref));
@@ -153,6 +181,7 @@ describe('the same results as the old full scans (import path, production code s
   }
 
   beforeAll(async () => {
+    ownerOfHex = (h) => fixtureOwners.get(h);
     for (let i = 0; i < N; i++) {
       await gov.add_neuron(neuronSpec({ id: nid(i), owner: ownerOf(i), hotkeys: hotkeysOf(i), stake: 100_000_000n, dissolve: 1000n }));
     }
@@ -278,6 +307,8 @@ describe('production size (seeded), before and after the upgrade', () => {
   const someNeurons = () => [3, 832, 1661, 40, 5000].map((i) => neuronRecord(seedNeuronId(i), seedOwner(i % 829)));
 
   beforeAll(async () => {
+    const seedOwners = new Map(Array.from({ length: PROD.neurons }, (_, i) => [hex(seedNeuronId(i)), seedOwner(i % PROD.owners)]));
+    ownerOfHex = (h) => seedOwners.get(h);
     const deadline = (await nowS()) - 10_000n;
     p1 = await install(pic, { name: 'rll_prepaging_seed', cycles: 200n * T, targetSubnetId: appSubnet });
     p2 = await install(pic, { name: 'rll_prepaging_seed', cycles: 200n * T, targetSubnetId: appSubnet });
@@ -342,6 +373,19 @@ describe('production size (seeded), before and after the upgrade', () => {
       + `new crediting message ${st.max_credit_instructions} instructions`);
     expect(burned[0]).toBeLessThan(burned[1]);
   });
+
+  it('the production code\'s principal balances split onto neurons on upgrade, every owner keeping its total', async () => {
+    // p2 still runs the production code: 463 owners hold principal balances from the cycle above
+    const before = await sortedBalances(p2);
+    expect(before.length).toBe(463);
+    await upgrade(p2);
+    for (let i = 0; i < 30 && !(await as(p2).get_legacy_split_status()).done; i++) await pic.tick(2);
+    const st = await as(p2).get_legacy_split_status();
+    expect(st).toMatchObject({ done: true, started: true, owners: 463n });
+    expect(await sortedBalances(p2)).toEqual(before);
+    expect(await sortedBalances(p2)).toEqual(await sortedBalances(p1)); // the same as crediting neurons directly
+    console.log(`legacy split at production size: ${st.owners} owners, ${st.kept_owners} kept a remainder`);
+  }, 600_000);
 });
 
 async function cyclesOf(ids) { return Promise.all(ids.map((id) => pic.getCyclesBalance(id))); }

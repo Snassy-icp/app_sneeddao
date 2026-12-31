@@ -30,7 +30,7 @@ const EXCLUDED = Principal.fromText('umo43-o3yqa-363iw-wroso-jm5az-kmfp2-rdzoj-q
 const BLOCK_TYPES_URL = 'https://app.sneeddao.com/api/rll#block-types';
 const CATALOGUE = [
   'rll_reconciliation', 'rll_distribution', 'rll_credit', 'rll_claim', 'rll_claim_incident', 'rll_claim_incident_resolve',
-  'rll_config_update', 'rll_admin_action',
+  'rll_legacy_split', 'rll_legacy_split_done', 'rll_config_update', 'rll_admin_action',
 ];
 const dave = user('dave');
 const erin = user('erin');
@@ -81,6 +81,22 @@ const since = async (mark, id = rllId) => (await verifiedLog(id)).slice(mark);
 const only = (blocks, t, pred = () => true) => blocks.filter((b) => b.t === t && pred(b));
 const one = (blocks, t, pred) => { const found = only(blocks, t, pred); expect(found, `${t}`).toHaveLength(1); return found[0]; };
 const configs = (blocks) => only(blocks, 'rll_config_update').map((b) => [b.key, b.value, b.old_value]);
+// Rewards accrue to neurons: the neurons each principal's rewards are on, as the fixtures attribute them
+const NEURONS_OF = () => ({ [alice.toText()]: [A1, A2], [bob.toText()]: [B], [EXCLUDED.toText()]: [X], [erin.toText()]: [H], [zed.toText()]: [Z], [dave.toText()]: [D] });
+const OWNER_OF_HEX = () => Object.fromEntries(Object.entries(NEURONS_OF()).flatMap(([o, ids]) => ids.map((id) => [hex(id), o])));
+/// per neuron (hex id) its amount of `ledger`, for the given neuron ids (the new code; [] on the production code)
+async function neuronAmounts(actor, ids, ledger) {
+  let rows;
+  try { rows = await actor.neuron_balances_of(ids.map((b) => Uint8Array.from(b))); } catch (e) { return {}; }
+  return Object.fromEntries(rows.map(([id, bal]) => [hex(id), bal.find(([t]) => t.toText() === ledger.toText())?.[1] ?? 0n]).filter(([, a]) => a > 0n));
+}
+/// what `owner` is owed of `ledger`: its neurons' balances plus its own principal balance
+async function owed(owner, ledger, actor = rll) {
+  const n = await neuronAmounts(actor, NEURONS_OF()[owner.toText()] ?? [], ledger);
+  return (await actor.balance_of(owner, ledger)) + Object.values(n).reduce((x, y) => x + y, 0n);
+}
+/// neuron amounts as the log lists them: [{ neuron, amount }] in the given neuron order
+const neuronList = (amounts, ids) => ids.map(hex).filter((h) => amounts[h] > 0n).map((h) => ({ neuron: h, amount: amounts[h] }));
 
 beforeAll(async () => {
   ({ pic, appSubnet, rootKey } = await createPic());
@@ -224,12 +240,16 @@ describe('distribution cycle', () => {
       expect(credits.reduce((s, c) => s + c.amount, 0n)).toBe(d.amount);
       for (const c of credits) {
         const owner = owners.find((o) => P(o) === c.owner);
-        expect(c.amount).toBe(await rll.balance_of(owner, ledger));
+        expect(c.amount).toBe(await owed(owner, ledger));
         expect(c.voting_power).toBe(vp[c.owner]);
+        // each of the owner's neurons is credited its own share, and holds it
+        const ids = NEURONS_OF()[owner.toText()];
+        expect(c.neurons).toEqual(neuronList(await neuronAmounts(rll, ids, ledger), ids));
+        expect(c.neurons.reduce((x, n) => x + n.amount, 0n)).toBe(c.amount);
       }
     }
     // dave's share of 1_000 REJ rounds down to zero: credited (an event), not logged
-    expect(await rll.balance_of(dave, rejId)).toBe(0n);
+    expect(await owed(dave, rejId)).toBe(0n);
     expect(await rll.get_user_token_distribution_events(dave, rejId)).toHaveLength(1);
     expect(only(blocks, 'rll_credit').some((c) => c.owner === P(EXCLUDED) || c.owner === P(zed))).toBe(false);
   });
@@ -238,17 +258,18 @@ describe('distribution cycle', () => {
 describe('claims', () => {
   it('log a paid claim with the owners whose balances paid it', async () => {
     const mark = await logLength();
-    const aliceA = await rll.balance_of(alice, tokAId);
+    const aliceA = await owed(alice, tokAId);
+    const aliceNeurons = neuronList(await neuronAmounts(rll, [A1, A2], tokAId), [A1, A2]);
     const idx = unwrap(await as(alice).claim_full_balance_of_hotkey(tokAId, FEE_A));
-    const bobA = await rll.balance_of(bob, tokAId);
+    const bobA = await owed(bob, tokAId);
     const idx2 = unwrap(await as(carol).claim_full_balance_of_hotkey(tokAId, FEE_A)); // carol, bob's hotkey, claims his share
     const [b1, b2] = await since(mark);
     const seq = (await rll.get_claim_events_for_hotkey(alice)).at(-1).sequence_number;
     expect(b1).toEqual({
       i: mark, t: 'rll_claim', caller: P(alice), token: P(tokAId), amount: aliceA - FEE_A, fee: FEE_A, total: aliceA,
-      owners: [{ owner: P(alice), amount: aliceA }], to: [P(alice)], ledger_tx: idx, seq,
+      owners: [], neurons: aliceNeurons, to: [P(alice)], ledger_tx: idx, seq,
     });
-    expect(b2).toMatchObject({ t: 'rll_claim', caller: P(carol), owners: [{ owner: P(bob), amount: bobA }], to: [P(carol)], ledger_tx: idx2, amount: bobA - FEE_A });
+    expect(b2).toMatchObject({ t: 'rll_claim', caller: P(carol), owners: [], neurons: [{ neuron: hex(B), amount: bobA }], to: [P(carol)], ledger_tx: idx2, amount: bobA - FEE_A });
     expect(await tokA.icrc1_balance_of(account(carol))).toBe(bobA - FEE_A);
   });
 
@@ -266,7 +287,8 @@ describe('claims', () => {
 
   it('log an incident for an unknown outcome, reserve it in the next cycle, and log its resolution', async () => {
     await rej.set_mode({ reject_before: null });
-    const total = await rll.balance_of(alice, rejId);
+    const total = await owed(alice, rejId);
+    const aliceRej = neuronList(await neuronAmounts(rll, [A1, A2], rejId), [A1, A2]);
     let mark = await logLength();
     const err = errOf(await as(alice).claim_full_balance_of_hotkey(rejId, FEE_R));
     expect(err.GenericError.message).toMatch(/Incident #0/);
@@ -274,7 +296,7 @@ describe('claims', () => {
     const [b] = await since(mark);
     expect(b).toEqual({
       i: mark, t: 'rll_claim_incident', incident_id: 0n, caller: P(alice), token: P(rejId), total, amount: total - FEE_R, fee: FEE_R,
-      owners: [{ owner: P(alice), amount: total }], seq: inc.sequence_number, memo: hex(inc.memo), created_at_time: inc.created_at_time,
+      owners: [], neurons: aliceRej, seq: inc.sequence_number, memo: hex(inc.memo), created_at_time: inc.created_at_time,
       error: inc.error_message,
     });
     expect(Buffer.from(inc.memo).toString()).toBe(`rll-claim:${inc.sequence_number}`);
@@ -295,12 +317,12 @@ describe('claims', () => {
     mark = await logLength();
     unwrap(await rll.resolve_claim_incident(0n, false));
     errOf(await rll.resolve_claim_incident(0n, false)); // already resolved: no block
-    expect(await since(mark)).toEqual([{ i: mark, t: 'rll_claim_incident_resolve', caller: P(admin), incident_id: 0n, token: P(rejId), landed: 0n, recredited: total, owners: [{ owner: P(alice), amount: total }] }]);
-    expect(await rll.balance_of(alice, rejId)).toBe(total);
+    expect(await since(mark)).toEqual([{ i: mark, t: 'rll_claim_incident_resolve', caller: P(admin), incident_id: 0n, token: P(rejId), landed: 0n, recredited: total, owners: [], neurons: aliceRej }]);
+    expect(await owed(alice, rejId)).toBe(total);
 
     // a transfer that landed although the reply was a reject: resolved as landed, nothing re-credited
     await rej.set_mode({ reject_after: null });
-    const erinTotal = await rll.balance_of(erin, rejId);
+    const erinTotal = await owed(erin, rejId);
     mark = await logLength();
     errOf(await as(erin).claim_full_balance_of_hotkey(rejId, FEE_R));
     unwrap(await rll.resolve_claim_incident(1n, true));
@@ -341,7 +363,8 @@ describe('verification and ingress', () => {
   it('verifies the whole log: certificate, tree, hash chain and catalogue', async () => {
     const blocks = await verifiedLog();
     expect(blocks).toHaveLength(await logLength());
-    expect(new Set(blocks.map((b) => b.t))).toEqual(new Set(CATALOGUE));
+    // every type but the legacy split's, which only the upgrade from principal balances writes (below)
+    expect(new Set(blocks.map((b) => b.t))).toEqual(new Set(CATALOGUE.filter((t) => !t.startsWith('rll_legacy_split'))));
   });
 
   it('refuses the log queries as update calls and oversized admin arguments at ingress', async () => {
@@ -448,8 +471,18 @@ describe('upgrades', () => {
     unwrap(await old.start_rll_main_loop());
     await runUntilIdle(old);
     const toMap = (arr) => Object.fromEntries(arr.map(([p, n]) => [p.toText(), n]));
+    // per principal, what it is owed (the upgrade moves principal balances onto neurons)
+    const owedAll = async () => {
+      const out = {};
+      const add = (o, t, n) => { if (n > 0n) { out[o] = out[o] ?? {}; out[o][t] = (out[o][t] ?? 0n) + n; } };
+      for (const [p, b] of await old.get_all_user_balances()) for (const [t, n] of b) add(p.toText(), t.toText(), n);
+      let rows = [];
+      try { rows = (await old.get_neuron_balances_page(0n, 2000n)).balances; } catch (e) { /* the production code */ }
+      for (const [id, b] of rows) for (const [t, n] of b) add(OWNER_OF_HEX()[hex(id)], t.toText(), n);
+      return out;
+    };
     const snapshot = async () => ({
-      balances: toMap((await old.get_all_user_balances()).map(([p, b]) => [p, toMap(b)])),
+      balances: await owedAll(),
       known: toMap(await old.get_known_tokens()),
       whitelisted: toMap(await old.get_whitelisted_tokens()),
       totals: toMap(await old.get_total_distributions()),
@@ -473,22 +506,33 @@ describe('upgrades', () => {
     expect(loopBefore.is_running).toBe(true);
 
     await pic.upgradeCanister({ sender: admin, canisterId: oldId, wasm: wasm(RLL_WASM), arg: IDL.encode([], []) });
-    await pic.tick(2);
+    await pic.tick(10); // the vote index, then the legacy split
+    expect((await old.get_legacy_split_status()).done).toBe(true);
     expect(await snapshot()).toEqual(before);
     const loopAfter = await old.get_main_loop_status();
     expect(loopAfter.is_running).toBe(true); // re-armed on its schedule
     expect(loopAfter.last_cycle_started).toEqual(loopBefore.last_cycle_started);
-    expect(await as(bob, oldId).icrc3_log_status()).toMatchObject({ log_length: 0n, live_blocks: 0n, archives: [], last_block_hash: [], history_imported: false });
-    expect(await as(bob, oldId).icrc3_get_tip_certificate()).toEqual([]);
+    // the log starts with the legacy split: one block per principal that had a balance, then
+    // the summary; block 0 has no phash and the log verifies
+    const split = await verifiedLog(oldId);
+    expect(split.length).toBeGreaterThan(1);
+    expect(split.slice(0, -1).every((b) => b.t === 'rll_legacy_split')).toBe(true);
+    // `owners` counts every principal processed, also those whose balances were all zero (no block)
+    expect(split.at(-1)).toMatchObject({ t: 'rll_legacy_split_done', owners: 4n, kept_owners: 0n });
+    expect(split.map((b) => b.owner).slice(0, -1).sort()).toEqual(Object.keys(before.balances).map((o) => P(Principal.fromText(o))).sort());
+    for (const b of split.slice(0, -1)) {
+      for (const t of b.tokens) expect(t.moved + t.kept).toBe(t.amount);
+    }
+    expect(await as(bob, oldId).icrc3_log_status()).toMatchObject({ log_length: BigInt(split.length), archives: [], history_imported: false });
 
-    // the first change after the upgrade is block 0, without phash; the log verifies
+    // an incident from the production code re-credits the principal it debited, which claims it itself
     const total = before.incidents[0].total;
     unwrap(await old.resolve_claim_incident(0n, false));
     unwrap(await as(alice, oldId).claim_full_balance_of_hotkey(rejId, FEE_R));
-    const blocks = await verifiedLog(oldId);
+    const blocks = (await verifiedLog(oldId)).slice(split.length);
     expect(blocks.map((b) => b.t)).toEqual(['rll_claim_incident_resolve', 'rll_claim']);
-    expect(blocks[0]).toMatchObject({ i: 0, incident_id: 0n, landed: 0n, recredited: total });
-    expect(blocks[1]).toMatchObject({ caller: P(alice), token: P(rejId), total, amount: total - FEE_R });
+    expect(blocks[0]).toMatchObject({ i: split.length, incident_id: 0n, landed: 0n, recredited: total });
+    expect(blocks[1]).toMatchObject({ caller: P(alice), token: P(rejId), total, amount: total - FEE_R, owners: [{ owner: P(alice), amount: total }] });
     unwrap(await old.stop_rll_main_loop());
   });
 });

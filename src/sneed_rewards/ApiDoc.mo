@@ -2,7 +2,7 @@
 module {
   public let text : Text = "# RLL rewards (canister rll)
 
-RLL is where Sneed DAO's Recursive Liquidity Loop pays out. Tokens that reach its main account (the DAO's revenue among them) are shared once a day among the owners of Sneed DAO neurons, in proportion to the voting power their neurons cast on Sneed DAO proposals. Owners, or principals added as hotkeys to their neurons, claim to their own wallet whenever they like. Every balance, distribution and claim is public.
+RLL is where Sneed DAO's Recursive Liquidity Loop pays out. Tokens that reach its main account (the DAO's revenue among them) are shared once a day among Sneed DAO neurons, in proportion to the voting power each cast on Sneed DAO proposals; each neuron's share is credited to that neuron. Any principal listed on a neuron (its owner or a hotkey) claims that neuron's rewards to its own wallet whenever it likes. Every balance, distribution and claim is public.
 
 - Production: `lvc4n-7aaaa-aaaam-adm6a-cai`
 - Staging: `twapx-riaaa-aaaak-qlojq-cai` (separate state; use it to test)
@@ -17,7 +17,7 @@ RLL is where Sneed DAO's Recursive Liquidity Loop pays out. Tokens that reach it
 ## Authentication
 
 - Queries answer anyone. Claiming is permissionless for any principal with a permission (owner or hotkey) on a Sneed neuron.
-- Shares are credited to each neuron's owner. A claim pays the **caller** the summed balances of the owners of every neuron the caller has a permission on (first 100 governance lists). **A hotkey can claim its neuron owner's rewards to itself**; only add hotkeys you trust with them.
+- Shares are credited to the neuron that earned them. A claim pays the **caller** the summed balances of every neuron the caller is itself listed on (any permission; up to 1,000 neurons from governance's `list_neurons`), plus the caller's own principal balance (`balance_of(caller, ledger)`: rewards credited before neuron balances existed that could not be moved onto a neuron). **A hotkey can claim the rewards of the neurons it is a hotkey on, to itself**; only add hotkeys you trust with them.
 - Calls are signed by a principal that is public on-chain; claims are logged under that principal. Nothing here is anonymous.
 - Admin methods (main loop, imports, token lists, limits, claim incidents, resets) are for controllers, Sneed SNS governance and `list_admins()`.
 
@@ -35,13 +35,14 @@ RLL is where Sneed DAO's Recursive Liquidity Loop pays out. Tokens that reach it
 
 ## Activity log (ICRC-3)
 
-- Every distribution (`rll_distribution`, then one `rll_credit` per owner credited), paid claim (`rll_claim`, with the owners whose balances paid it), unknown-outcome claim and its resolution, each cycle's per-token reconciliation and every admin change is a certified, hash-chained block: `icrc3_get_blocks`, `icrc3_get_archives`, `icrc3_get_tip_certificate`, `icrc3_supported_block_types` (queries). Old blocks move to archive canisters. Block types: https://app.sneeddao.com/api/rll#block-types
+- Every distribution (`rll_distribution`, then one `rll_credit` per principal credited, listing its neurons and their shares), paid claim (`rll_claim`, with the neurons and the principal balance that paid it), the one-time move of earlier principal balances onto neurons (`rll_legacy_split`, `rll_legacy_split_done`), unknown-outcome claim and its resolution, each cycle's per-token reconciliation and every admin change is a certified, hash-chained block: `icrc3_get_blocks`, `icrc3_get_archives`, `icrc3_get_tip_certificate`, `icrc3_supported_block_types` (queries). Old blocks move to archive canisters. Block types: https://app.sneeddao.com/api/rll#block-types
 
 ## Errors, retries and Busy
 
 - Retrying a claim is safe: balances are debited before the transfer and restored only when it certainly did not happen, so nothing is paid twice.
 - Unknown ledger outcome: `Err(GenericError { error_code = 1 })` saying balances were NOT re-credited and an incident was recorded; the DAO resolves it against the ledger memo. Check `get_claim_events_for_hotkey` and the wallet before retrying.
-- Two concurrent claims covering the same owners: the loser traps and changes nothing; retry.
+- Two concurrent claims covering the same neurons: the loser traps and changes nothing; retry.
+- Once, right after the upgrade that introduced neuron balances, claims answer `Err(GenericError { error_code = 503 })` for a few minutes while earlier principal balances move onto neurons (`get_legacy_split_status()`); retry then.
 - Rate limits per caller (`get_rate_limits()`): `claim_full_balance_of_hotkey`, `balances_of_hotkey` and `balance_reconciliation` allow a burst (30 by default) and then a steady rate (10 a minute). Beyond it the ingress guard refuses the call (a canister caller gets `Err(GenericError { error_code = 429 })` for a claim, a reject for the others); wait a few seconds and retry. Claim each token once; there is no need to poll. `balance_reconciliation()` refuses anonymous callers: for display, read `get_known_tokens()`, each ledger's `icrc1_balance_of` of rll's main account, and pass them to the query `balance_reconciliation_from_balances`.
 
 ## Common pitfalls
@@ -54,7 +55,7 @@ RLL is where Sneed DAO's Recursive Liquidity Loop pays out. Tokens that reach it
 ## Start with these methods
 
 - `get_known_tokens()`, `get_main_loop_status()`, `get_import_stage()`
-- `balances_of_hotkey_neurons(neurons)`, `balance_of(owner, ledger)`, `get_hotkey_voting_power(neurons)`
+- `balances_of_hotkey_neurons(neurons)`, `neuron_balances_of(neuron_ids)`, `balance_of(principal, ledger)`, `get_hotkey_voting_power(neurons)`
 - `claim_full_balance_of_hotkey(ledger, fee)`
 - `get_claim_events_for_hotkey(principal)`, `get_hotkey_claimed_amounts(principal)`, `get_user_distributions(owner)`, `get_user_specific_distribution_events(owner)`, `get_event_statistics()`
 

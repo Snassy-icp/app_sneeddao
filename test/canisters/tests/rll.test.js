@@ -49,7 +49,21 @@ const nowS = async () => BigInt(Math.floor((await pic.getTime()) / 1000));
 const toMap = (arr) => Object.fromEntries(arr.map(([p, n]) => [p.toText(), n]));
 const ballot = (vote, vp) => ({ vote, cast_timestamp_seconds: 1n, voting_power: vp });
 const listToken = (id, symbol, fee, standard = 'ICRC1') => ({ canisterId: id.toText(), decimals: 8n, fee, name: `${symbol} token`, symbol, standard });
-const local = (owner, ledger) => rll.balance_of(owner, ledger);
+// What an owner can claim of a token: its neurons' balances (rewards accrue to neurons) plus
+// its own principal balance.
+const neuronsOf = (owner) => ({
+  [alice.toText()]: [A1, A2], [bob.toText()]: [B], [erin.toText()]: [H], [zed.toText()]: [Z], [EXCLUDED.toText()]: [X],
+})[owner.toText()] ?? [];
+const local = async (owner, ledger) => {
+  let total = await rll.balance_of(owner, ledger);
+  const ids = neuronsOf(owner);
+  if (ids.length) {
+    for (const [, bal] of await rll.neuron_balances_of(ids.map((b) => Uint8Array.from(b)))) {
+      for (const [t, a] of bal) if (t.toText() === ledger.toText()) total += a;
+    }
+  }
+  return total;
+};
 const advance = async (seconds, ticks = 6) => { await pic.advanceTime(seconds * 1000); await pic.tick(ticks); };
 const stage = () => rll.get_import_stage();
 /// pump the orchestrator (15 s steps) until it is idle with no timer
@@ -326,10 +340,11 @@ describe('distribution cycle', () => {
     expect(await rll.get_user_distribution_events()).toHaveLength(6);
     expect(await rll.get_user_specific_distribution_events(alice)).toHaveLength(2);
     expect(await rll.get_user_token_distribution_events(alice, rejId)).toEqual([expect.objectContaining({ amount: 2_500n, user: alice })]);
-    const all = toMap((await rll.get_all_user_balances()).map(([p, b]) => [p, toMap(b)]));
-    expect(all[bob.toText()]).toEqual({ [tokAId.toText()]: 256_000n, [rejId.toText()]: 1_250n });
-    expect(all[zed.toText()]).toBeUndefined();
-    expect(all[EXCLUDED.toText()]).toBeUndefined();
+    // rewards accrue to neurons: no principal balances, bob's share is on his neuron B
+    expect(await rll.get_all_user_balances()).toEqual([]);
+    const [[, bBal]] = await rll.neuron_balances_of([Uint8Array.from(B)]);
+    expect(toMap(bBal)).toEqual({ [tokAId.toText()]: 256_000n, [rejId.toText()]: 1_250n });
+    expect(await rll.neuron_balances_count()).toBe(4n); // A1, A2, B, H; not Z (abstained) or X (excluded)
     const rec = await rll.balance_reconciliation();
     expect(rec.map((r) => [r.token_id.toText(), r.local_total, r.server_balance, r.remaining, r.underflow]).sort()).toEqual(
       [[tokAId.toText(), 1_024_000n, 1_024_000n, 0n, 0n], [rejId.toText(), 5_000n, 5_000n, 0n, 0n]].sort());
@@ -345,7 +360,9 @@ describe('distribution cycle', () => {
     expect(toMap(await rllCarol.balances_of_hotkey())).toEqual({ [tokAId.toText()]: 256_000n, [rejId.toText()]: 1_250n });
     expect(toMap(await rllAlice.balances_of_hotkey())).toEqual({ [tokAId.toText()]: 512_000n, [rejId.toText()]: 2_500n });
     expect(await rllDave.balances_of_hotkey()).toEqual([]);
-    expect(toMap(await rll.balances_of_hotkey_neurons([jsNeuron(B, [[carol, [3, 4]], [bob, FULL]])]))).toEqual({ [tokAId.toText()]: 256_000n, [rejId.toText()]: 1_250n });
+    expect(toMap(await rllCarol.balances_of_hotkey_neurons([jsNeuron(B, [[carol, [3, 4]], [bob, FULL]])]))).toEqual({ [tokAId.toText()]: 256_000n, [rejId.toText()]: 1_250n });
+    // only neurons the caller is itself listed on count
+    expect(await rllDave.balances_of_hotkey_neurons([jsNeuron(B, [[carol, [3, 4]], [bob, FULL]])])).toEqual([]);
   });
 });
 
@@ -408,7 +425,7 @@ describe('claims', () => {
     expect(await rej.get_transactions()).toEqual([]);
     const [inc] = await rll.list_claim_incidents();
     expect(inc).toMatchObject({ id: 0n, token_id: rejId, recipient: alice, total: 2_500n, amount: 2_400n, fee: FEE_R, resolved: false, landed: [], resolved_at: [] });
-    expect(inc.owners.map(([p, n]) => [p.toText(), n])).toEqual([[alice.toText(), 2_500n]]);
+    expect(inc.owners).toEqual([]); // alice's rewards were on her neurons, not her principal
     expect(Buffer.from(inc.memo).toString()).toBe(`rll-claim:${inc.sequence_number}`);
     // a reconciliation now shows the gap the incident explains
     expect((await rll.balance_reconciliation()).find((r) => r.token_id.toText() === rejId.toText())).toMatchObject({ remaining: 2_500n });
@@ -419,7 +436,7 @@ describe('claims', () => {
     expect(await rll.get_token_total_distribution(rejId)).toBe(distributedBefore);
     expect(await rll.total_balance(rejId)).toBe(2_500n); // bob's and erin's 1_250 each
     expect(await local(alice, rejId)).toBe(0n);
-    expect(unwrap(await rll.resolve_claim_incident(0n, false))).toBe('Incident #0 resolved: transfer did not land, 1 owner balance(s) re-credited');
+    expect(unwrap(await rll.resolve_claim_incident(0n, false))).toBe('Incident #0 resolved: transfer did not land, 0 owner balance(s) and 2 neuron balance(s) re-credited');
     expect(await local(alice, rejId)).toBe(2_500n);
     expect(errOf(await rll.resolve_claim_incident(0n, false))).toBe('Incident #0 not found or already resolved');
     expect(errOf(await rll.resolve_claim_incident(7n, true))).toBe('Incident #7 not found or already resolved');

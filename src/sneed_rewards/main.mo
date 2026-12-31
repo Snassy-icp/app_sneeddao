@@ -188,6 +188,37 @@ shared (deployer) persistent actor class SneedRLL() = this {
 
   transient var balances = Map.fromIter<Principal, T.LocalBalances>(stable_balances.vals(), 100, Principal.equal, Principal.hash);
 
+  // Rewards accrue to neurons (2026-12). A distribution credits each voting neuron its own
+  // share, and a claim pays the caller what the neurons it is directly listed on hold (any
+  // permission, from list_neurons(of_principal = caller)). Nothing is decided by guessing a
+  // neuron's owner from its permission list any more: anyone can put any principal on their own
+  // neuron, so that guess let a decoy neuron route another principal's balance to its creator.
+  // `balances` (by principal) keeps what was credited before: the upgrade splits it onto each
+  // principal's neurons (legacy split below); what cannot be split stays there, claimable only
+  // by that principal itself.
+  var stable_neuron_balances : [(Blob, T.LocalBalances)] = []; // neuron id
+  transient var neuron_balances = Map.fromIter<Blob, T.LocalBalances>(stable_neuron_balances.vals(), 100, Blob.equal, Blob.hash);
+  // Claim incidents (ambiguous transfer outcomes) record the principal balances they debited in
+  // ClaimIncident.owners; the neuron balances they debited are kept here, by incident id.
+  var claim_incident_neuron_debits : [(Nat, [(Blob, Nat)])] = [];
+
+  // The legacy split, once, after the upgrade that introduced neuron balances: each principal's
+  // balance is moved onto the neurons the stored owner map attributes to it (the map as of the
+  // last neuron import: the RLL main loop was stopped on 2026-12-31 so no import could change it),
+  // pro rata to each neuron's cast voting power over all imported proposals (the vote index, the
+  // basis every share was computed from). A principal with no such voting neuron keeps its
+  // balance. Runs in slices on a timer that stops when done; until then claims, distribution
+  // cycles and neuron imports are refused.
+  var legacy_split_done : Bool = false;
+  var legacy_split_queue : [Principal] = [];
+  var legacy_split_next : Nat = 0;
+  var legacy_split_started : Bool = false;
+  var legacy_split_moved : [(Principal, Nat)] = []; // per token, moved onto neurons
+  var legacy_split_kept_owners : Nat = 0; // principals that kept (part of) a balance
+  transient var legacy_split_timer : ?Nat = null;
+  transient var legacy_split_owner_neurons : ?Map.HashMap<Principal, Buffer.Buffer<Blob>> = null;
+  transient let LEGACY_SPLIT_SLICE : Nat64 = 2_000_000_000;
+
   transient var import_neuron_ticks : Nat = 0;
   transient var import_prop_ticks : Nat = 0;
   transient var distribute_tokens_ticks : Nat = 0;
@@ -270,9 +301,17 @@ shared (deployer) persistent actor class SneedRLL() = this {
     local_total_balance(icrc1_ledger_canister_id);
   };
 
+  // Everything owed: the principal balances and the neuron balances.
   private func local_total_balance(icrc1_ledger_canister_id : Principal) : Nat {
     var total : Nat = 0;
     for ((owner, local_balances) in balances.entries()) {
+      for (local_balance in local_balances.balances.vals()) {
+        if (local_balance.icrc1_ledger_canister_id == icrc1_ledger_canister_id) {
+          total += local_balance.amount;
+        };
+      };
+    };
+    for ((_, local_balances) in neuron_balances.entries()) {
       for (local_balance in local_balances.balances.vals()) {
         if (local_balance.icrc1_ledger_canister_id == icrc1_ledger_canister_id) {
           total += local_balance.amount;
@@ -287,10 +326,10 @@ shared (deployer) persistent actor class SneedRLL() = this {
   };
 
 
+  // Per token, everything owed: the principal balances and the neuron balances.
   private func get_all_token_balances() : [(Principal, Nat)] {
     let token_totals = HashMap.HashMap<Principal, Nat>(10, Principal.equal, Principal.hash);
-    
-    for ((owner, local_balances) in balances.entries()) {
+    let add = func(local_balances : T.LocalBalances) {
       for (local_balance in local_balances.balances.vals()) {
         let token_id = local_balance.icrc1_ledger_canister_id;
         let current_total = switch (token_totals.get(token_id)) {
@@ -300,7 +339,9 @@ shared (deployer) persistent actor class SneedRLL() = this {
         token_totals.put(token_id, current_total + local_balance.amount);
       };
     };
-    
+    for ((_, local_balances) in balances.entries()) { add(local_balances) };
+    for ((_, local_balances) in neuron_balances.entries()) { add(local_balances) };
+
     Iter.toArray(token_totals.entries());
   };
 
@@ -449,9 +490,15 @@ shared (deployer) persistent actor class SneedRLL() = this {
     Buffer.toArray(results);
   };
 
-  public query func balances_of_hotkey_neurons(neurons : [T.Neuron]) : async [(Principal, Nat)] {
-    let owners = get_hotkey_owners_from_neurons(neurons);
-    get_balances_from_owners(owners);
+  // Per token, what the caller could claim: the balances of those of the given neurons the
+  // caller is listed on (the frontend passes the caller's own neurons from list_neurons), plus the
+  // caller's own principal balance. While the legacy split runs, the old view (the balances of
+  // the neurons' guessed owners) is added, so nothing seems to vanish for a few minutes.
+  public shared query ({ caller }) func balances_of_hotkey_neurons(neurons : [T.Neuron]) : async [(Principal, Nat)] {
+    let ids = listed_neuron_ids(caller, neurons);
+    let pending = legacy_split_pending();
+    let owners = if (pending) { get_hotkey_owners_from_neurons(neurons) } else { [caller] };
+    sum_token_amounts([get_balances_from_owners(owners), neuron_token_totals(ids)]);
   };
 
   public shared  ({ caller }) func balances_of_hotkey() : async [(Principal, Nat)] {
@@ -695,6 +742,7 @@ shared (deployer) persistent actor class SneedRLL() = this {
       case (null) { };
     };
 
+    if (legacy_split_pending()) return #err(LEGACY_SPLIT_BUSY);
     assert orchestrator_stage == #idle;
     assert neuron_import_timer_id == null;
     assert proposal_import_timer_id == null;
@@ -1086,6 +1134,7 @@ shared (deployer) persistent actor class SneedRLL() = this {
     if (not is_admin(caller)) {
         return #err("Caller is not admin");
     };
+    if (legacy_split_pending()) return #err(LEGACY_SPLIT_BUSY);
     
     // Cancel any existing timer
     switch(neuron_import_timer_id) {
@@ -1107,6 +1156,7 @@ shared (deployer) persistent actor class SneedRLL() = this {
     if (not is_admin(caller)) {
         return #err("Caller is not admin");
     };
+    if (legacy_split_pending()) return #err(LEGACY_SPLIT_BUSY);
     
     // Cancel any existing timer
     switch(neuron_import_timer_id) {
@@ -1235,16 +1285,45 @@ shared (deployer) persistent actor class SneedRLL() = this {
     false;
   };
 
+  // A claim pays the caller (`hotkey`) what it may claim of one token: the balances of the
+  // neurons it is directly listed on, plus its own principal balance (what the legacy split left
+  // it). Nobody else's principal balance is ever touched.
   private func claim_hotkey_balance(hotkey : Principal, icrc1_ledger_canister_id : Principal, fee : Nat) : async T.TransferResult {
+    if (legacy_split_pending()) {
+      return #Err(#GenericError { error_code = 503; message = LEGACY_SPLIT_BUSY });
+    };
     event_sequence += 1;
     let seq = event_sequence;
-    
-    let owner_balances = await get_hotkey_owner_balances(hotkey, icrc1_ledger_canister_id);
-    var total_balance : Nat = 0;
 
-    for((owner, balance) in owner_balances.vals()) {
-        total_balance += balance;
-        assert decrease_balance(owner, icrc1_ledger_canister_id, balance);
+    let listed = await list_hotkey_neurons(hotkey);
+    let neuron_ids = listed_neuron_ids(hotkey, listed);
+
+    // Debit everything in this message (no await from here until the transfer).
+    let neuron_debits = Buffer.Buffer<(Blob, Nat)>(neuron_ids.size());
+    var total_balance : Nat = 0;
+    for (id in neuron_ids.vals()) {
+      let amt = get_neuron_balance(id, icrc1_ledger_canister_id);
+      if (amt > 0) {
+        assert decrease_neuron_balance(id, icrc1_ledger_canister_id, amt);
+        neuron_debits.add((id, amt));
+        total_balance += amt;
+      };
+    };
+    let own = get_balance(hotkey, icrc1_ledger_canister_id);
+    if (own > 0) {
+      assert decrease_balance(hotkey, icrc1_ledger_canister_id, own);
+      total_balance += own;
+    };
+    let owner_balances : [(Principal, Nat)] = if (own > 0) { [(hotkey, own)] } else { [] };
+    let neuron_amounts : [(Blob, Nat)] = Buffer.toArray(neuron_debits);
+
+    let recredit = func() {
+      for ((owner, balance) in owner_balances.vals()) {
+        ignore increase_balance(owner, icrc1_ledger_canister_id, balance);
+      };
+      for ((id, balance) in neuron_amounts.vals()) {
+        ignore increase_neuron_balance(id, icrc1_ledger_canister_id, balance);
+      };
     };
 
     let amount = if (total_balance >= fee) { total_balance - fee } else { 0 };
@@ -1253,9 +1332,7 @@ shared (deployer) persistent actor class SneedRLL() = this {
     // writing a pending/failed pair into the claim log. This is the normal state of a hotkey
     // that has nothing accrued, not a failure.
     if (total_balance <= fee) {
-        for((owner, balance) in owner_balances.vals()) {
-            ignore increase_balance(owner, icrc1_ledger_canister_id, balance);
-        };
+        recredit();
         return #Err(#InsufficientFunds { balance = total_balance});
     };
 
@@ -1301,17 +1378,15 @@ shared (deployer) persistent actor class SneedRLL() = this {
                 icrc3_add<system>("rll_claim", [
                     ("caller", Icrc3Log.principal(hotkey)), ("token", Icrc3Log.principal(icrc1_ledger_canister_id)),
                     ("amount", #Nat(amount)), ("fee", #Nat(fee)), ("total", #Nat(total_balance)),
-                    ("owners", icrc3_owner_amounts(owner_balances)), ("to", Icrc3Log.account(hotkey, null)),
+                    ("owners", icrc3_owner_amounts(owner_balances)), ("neurons", icrc3_neuron_amounts(neuron_amounts)),
+                    ("to", Icrc3Log.account(hotkey, null)),
                     ("ledger_tx", #Nat(index)), ("seq", #Nat(seq)),
                 ]);
             };
             case (#Err(err)) {
                 // Log failed claim
                 log_claim(seq, hotkey, icrc1_ledger_canister_id, amount, fee, #Failed, ?debug_show(err), null);
-                
-                for((owner, balance) in owner_balances.vals()) {
-                    ignore increase_balance(owner, icrc1_ledger_canister_id, balance);
-                };
+                recredit();
             };
         };
 
@@ -1323,25 +1398,22 @@ shared (deployer) persistent actor class SneedRLL() = this {
 
         // Classify the thrown call by its error code. These codes guarantee the
         // call never executed (not delivered, or the ledger trapped and rolled
-        // back), so re-crediting the owners is safe and no manual step is needed.
+        // back), so re-crediting is safe and no manual step is needed.
         let not_executed = switch (Error.code(e)) {
             case (#system_fatal or #system_transient or #destination_invalid or #canister_error) { true };
             case _ { false };
         };
         if (not_executed) {
-            for((owner, balance) in owner_balances.vals()) {
-                ignore increase_balance(owner, icrc1_ledger_canister_id, balance);
-            };
+            recredit();
             return #Err(#GenericError { error_code = 1; message = Error.message(e); });
         };
 
         // Ambiguous outcome: the await threw with a code that does not rule out the
         // transfer having executed on the ledger. We must NOT re-credit — restoring the
         // balance after a transfer that actually landed would enable a double-withdrawal.
-        // Instead, leave the owners debited and record a persistent incident carrying
+        // Instead, leave the balances debited and record a persistent incident carrying
         // everything needed to reconcile it manually (match the memo in the ledger's
-        // get_transactions; re-credit the recorded owners via resolve_claim_incident if
-        // it turns out the transfer never landed).
+        // get_transactions; re-credit via resolve_claim_incident if it never landed).
         let incident_id = create_claim_incident(
             seq,
             icrc1_ledger_canister_id,
@@ -1354,9 +1426,13 @@ shared (deployer) persistent actor class SneedRLL() = this {
             claim_created_at,
             Error.message(e)
         );
+        if (neuron_amounts.size() > 0) {
+            claim_incident_neuron_debits := Array.append(claim_incident_neuron_debits, [(incident_id, neuron_amounts)]);
+        };
         icrc3_add<system>("rll_claim_incident", [
             ("incident_id", #Nat(incident_id)), ("caller", Icrc3Log.principal(hotkey)), ("token", Icrc3Log.principal(icrc1_ledger_canister_id)),
             ("total", #Nat(total_balance)), ("amount", #Nat(amount)), ("fee", #Nat(fee)), ("owners", icrc3_owner_amounts(owner_balances)),
+            ("neurons", icrc3_neuron_amounts(neuron_amounts)),
             ("seq", #Nat(seq)), ("memo", #Blob(claim_memo)), ("created_at_time", Icrc3Log.nat64(claim_created_at)), ("error", #Text(Error.message(e))),
         ]);
         return #Err(#GenericError {
@@ -1364,6 +1440,13 @@ shared (deployer) persistent actor class SneedRLL() = this {
             message = "Transfer outcome unknown; balances were NOT re-credited. Incident #" # Nat.toText(incident_id) # " recorded for manual reconciliation. Underlying error: " # Error.message(e);
         });
     };
+  };
+
+  private func incident_neuron_debits(id : Nat) : [(Blob, Nat)] {
+    for ((iid, debits) in claim_incident_neuron_debits.vals()) {
+      if (iid == id) return debits;
+    };
+    [];
   };
 
 
@@ -1402,14 +1485,18 @@ shared (deployer) persistent actor class SneedRLL() = this {
         icrc3_add<system>("rll_claim_incident_resolve", Array.append<(Text, T3.Value)>([
           ("caller", Icrc3Log.principal(caller)), ("incident_id", #Nat(id)), ("token", Icrc3Log.principal(inc.token_id)),
           ("landed", #Nat(if (landed) 1 else 0)), ("recredited", #Nat(if (landed) 0 else inc.total)),
-        ], if (landed) { [] } else { [("owners", icrc3_owner_amounts(inc.owners))] }));
+        ], if (landed) { [] } else { [("owners", icrc3_owner_amounts(inc.owners)), ("neurons", icrc3_neuron_amounts(incident_neuron_debits(id)))] }));
         if (not landed) {
           // Transfer never executed → make the owners whole by restoring exactly
           // what was debited.
           for ((owner, amt) in inc.owners.vals()) {
             ignore increase_balance(owner, inc.token_id, amt);
           };
-          #ok("Incident #" # Nat.toText(id) # " resolved: transfer did not land, " # Nat.toText(inc.owners.size()) # " owner balance(s) re-credited");
+          let neuron_debits = incident_neuron_debits(id);
+          for ((nid, amt) in neuron_debits.vals()) {
+            ignore increase_neuron_balance(nid, inc.token_id, amt);
+          };
+          #ok("Incident #" # Nat.toText(id) # " resolved: transfer did not land, " # Nat.toText(inc.owners.size()) # " owner balance(s) and " # Nat.toText(neuron_debits.size()) # " neuron balance(s) re-credited");
         } else {
           #ok("Incident #" # Nat.toText(id) # " resolved: transfer confirmed landed, no re-credit");
         };
@@ -1417,28 +1504,80 @@ shared (deployer) persistent actor class SneedRLL() = this {
     };
   };
 
-  // returns (owner, amount) pairs for balances of the owner accounts of neurons tagged by the given hotkey, for a given token
-  private func get_hotkey_owner_balances(hotkey : Principal, icrc1_ledger_canister_id : Principal) : async [(Principal, Nat)] {
-    let owners = await get_hotkey_owners(hotkey);
-    let ledger_amounts = Map.HashMap<Principal, Nat>(10, Principal.equal, Principal.hash); 
-    for (owner in owners.vals()) {
-      switch (balances.get(owner)) {
-        case (null) { };
-        case (?local_balances) {
-          for (local_balance in local_balances.balances.vals()) {
-            if (local_balance.icrc1_ledger_canister_id == icrc1_ledger_canister_id) {
-              ledger_amounts.put(owner, local_balance.amount);
-            };
+  private func get_hotkey_balances(hotkey : Principal) : async [(Principal, Nat)] {
+    let listed = await list_hotkey_neurons(hotkey);
+    let ids = listed_neuron_ids(hotkey, listed);
+    let owners = if (legacy_split_pending()) { get_hotkey_owners_from_neurons(listed) } else { [hotkey] };
+    sum_token_amounts([get_balances_from_owners(owners), neuron_token_totals(ids)]);
+  };
+
+  // The caller's neurons, every page of list_neurons(of_principal = hotkey), at most
+  // MAX_HOTKEY_NEURON_PAGES pages of 100.
+  transient let MAX_HOTKEY_NEURON_PAGES : Nat = 10;
+  private func list_hotkey_neurons(hotkey : Principal) : async [T.Neuron] {
+    let all = Buffer.Buffer<T.Neuron>(16);
+    var start : ?T.NeuronId = null;
+    var pages = 0;
+    label paging loop {
+      let result = await sneed_gov_canister.list_neurons({ of_principal = ?hotkey; limit = 100; start_page_at = start });
+      for (n in result.neurons.vals()) { all.add(n) };
+      pages += 1;
+      if (result.neurons.size() < 100 or pages >= MAX_HOTKEY_NEURON_PAGES) break paging;
+      start := result.neurons[result.neurons.size() - 1].id;
+      if (start == null) break paging;
+    };
+    Buffer.toArray(all);
+  };
+
+  // The ids of the given neurons that `who` is itself listed on (any permission), each once.
+  private func listed_neuron_ids(who : Principal, neurons : [T.Neuron]) : [Blob] {
+    let seen = Map.HashMap<Blob, ()>(neurons.size() + 1, Blob.equal, Blob.hash);
+    let out = Buffer.Buffer<Blob>(neurons.size());
+    for (neuron in neurons.vals()) {
+      switch (neuron.id) {
+        case (null) {};
+        case (?nid) {
+          var listed = false;
+          for (permission in neuron.permissions.vals()) {
+            if (permission.principal == ?who) { listed := true };
+          };
+          if (listed and seen.get(nid.id) == null) {
+            seen.put(nid.id, ());
+            out.add(nid.id);
           };
         };
       };
     };
-    Iter.toArray(ledger_amounts.entries());
+    Buffer.toArray(out);
   };
 
-  private func get_hotkey_balances(hotkey : Principal) : async [(Principal, Nat)] {
-    let owners = await get_hotkey_owners(hotkey);
-    get_balances_from_owners(owners);
+  // Per token, the summed balances of the given neurons.
+  private func neuron_token_totals(ids : [Blob]) : [(Principal, Nat)] {
+    let totals = Map.HashMap<Principal, Nat>(10, Principal.equal, Principal.hash);
+    for (id in ids.vals()) {
+      switch (neuron_balances.get(id)) {
+        case (null) {};
+        case (?lb) {
+          for (b in lb.balances.vals()) {
+            let cur = switch (totals.get(b.icrc1_ledger_canister_id)) { case (?a) a; case null 0 };
+            totals.put(b.icrc1_ledger_canister_id, cur + b.amount);
+          };
+        };
+      };
+    };
+    Iter.toArray(totals.entries());
+  };
+
+  // Per token, the sum of several (token, amount) lists.
+  private func sum_token_amounts(lists : [[(Principal, Nat)]]) : [(Principal, Nat)] {
+    let totals = Map.HashMap<Principal, Nat>(10, Principal.equal, Principal.hash);
+    for (l in lists.vals()) {
+      for ((token, amount) in l.vals()) {
+        let cur = switch (totals.get(token)) { case (?a) a; case null 0 };
+        totals.put(token, cur + amount);
+      };
+    };
+    Iter.toArray(totals.entries());
   };
 
   private func get_balances_from_owners(owners : [Principal]) : [(Principal, Nat)] {
@@ -1460,40 +1599,6 @@ shared (deployer) persistent actor class SneedRLL() = this {
     Iter.toArray(ledger_amounts.entries());
   };
 
-
-  private func get_hotkey_owners(hotkey : Principal) : async [Principal] {
-
-    let owners = Map.HashMap<Principal, Nat>(10, Principal.equal, Principal.hash);
-
-    // Call list_neurons for caller
-    let result = await sneed_gov_canister.list_neurons({ 
-      of_principal = ?hotkey;
-      limit = 100;
-      start_page_at = null; 
-    });
-
-    // Iterate over the batch of neurons returned by the governance canister.
-    for (neuron in result.neurons.vals()) {      
-
-      //get owner for each neuron
-      switch (get_neuron_owner(neuron)) {
-        case (null) { };
-        case (?neuron_owner) { 
-          switch (owners.get(neuron_owner)) {
-            case (null) {
-              owners.put(neuron_owner, 1);
-            };
-            case (?existing) {
-              owners.put(neuron_owner, existing + 1);
-            };
-          };
-        };
-      };
-
-    };
-
-    Iter.toArray(owners.keys());
-  };
 
   private func get_hotkey_owners_from_neurons(neurons : [T.Neuron]) : [Principal] {
     let owners = Map.HashMap<Principal, Nat>(10, Principal.equal, Principal.hash);
@@ -1537,7 +1642,7 @@ shared (deployer) persistent actor class SneedRLL() = this {
       var total_distributed : Nat = 0;
 
       for ((owner, amount) in dist_list.vals()) {
-        ignore increase_balance(owner, icrc1_ledger_canister_id, amount);
+        credit_owner_neurons(dist.neuron_shares, owner, icrc1_ledger_canister_id);
         // Record per-user distribution
         record_user_distribution(owner, icrc1_ledger_canister_id, amount);
         total_distributed += amount;
@@ -1581,6 +1686,7 @@ shared (deployer) persistent actor class SneedRLL() = this {
           icrc3_add<system>("rll_credit", [
             ("owner", Icrc3Log.principal(owner)), ("token", token_v), ("amount", #Nat(amount)),
             ("voting_power", #Nat(vp)), ("distribution", #Nat(summary)),
+            ("neurons", icrc3_neuron_amounts(owner_neuron_shares(dist.neuron_shares, owner))),
           ]);
         };
       };
@@ -1617,7 +1723,7 @@ shared (deployer) persistent actor class SneedRLL() = this {
           // canister), crediting goes on in the reject's callback, also a new message
           try { await yield_message() } catch (_) {};
         };
-        ignore increase_balance(owner, icrc1_ledger_canister_id, amount);
+        credit_owner_neurons(dist.neuron_shares, owner, icrc1_ledger_canister_id);
         record_user_distribution(owner, icrc1_ledger_canister_id, amount);
         append_user_distribution_event({ user = owner; token_id = icrc1_ledger_canister_id; amount; timestamp; proposal_range });
         remove_pending_credit(icrc1_ledger_canister_id, amount);
@@ -1626,6 +1732,7 @@ shared (deployer) persistent actor class SneedRLL() = this {
           icrc3_add<system>("rll_credit", [
             ("owner", Icrc3Log.principal(owner)), ("token", token_v), ("amount", #Nat(amount)),
             ("voting_power", #Nat(vp)), ("distribution", #Nat(summary)),
+            ("neurons", icrc3_neuron_amounts(owner_neuron_shares(dist.neuron_shares, owner))),
           ]);
         };
         i += 1;
@@ -1636,6 +1743,18 @@ shared (deployer) persistent actor class SneedRLL() = this {
   };
 
   private func yield_message() : async () {};
+
+  // The neurons that make up an owner's share in a distribution.
+  private func owner_neuron_shares(ns : Map.HashMap<Principal, Buffer.Buffer<(Blob, Nat)>>, owner : Principal) : [(Blob, Nat)] {
+    switch (ns.get(owner)) { case (?b) Buffer.toArray(b); case null [] };
+  };
+
+  // Credits each of the owner's neurons its own share (their sum is the owner's share).
+  private func credit_owner_neurons(ns : Map.HashMap<Principal, Buffer.Buffer<(Blob, Nat)>>, owner : Principal, icrc1_ledger_canister_id : Principal) {
+    for ((nid, share) in owner_neuron_shares(ns, owner).vals()) {
+      if (share > 0) { ignore increase_neuron_balance(nid, icrc1_ledger_canister_id, share) };
+    };
+  };
 
   private func add_pending_credit(token_id : Principal, amount : Nat) {
     let cur = switch (pending_credit.get(token_id)) { case (?a) a; case null 0 };
@@ -1734,6 +1853,226 @@ shared (deployer) persistent actor class SneedRLL() = this {
     };
   };
 
+  // NEURON BALANCES
+
+  private func get_neuron_balance(id : Blob, icrc1_ledger_canister_id : Principal) : Nat {
+    switch (neuron_balances.get(id)) {
+      case (null) { 0 };
+      case (?lb) {
+        for (b in lb.balances.vals()) {
+          if (b.icrc1_ledger_canister_id == icrc1_ledger_canister_id) return b.amount;
+        };
+        0;
+      };
+    };
+  };
+
+  private func set_neuron_balance(id : Blob, icrc1_ledger_canister_id : Principal, new_balance : Nat) {
+    switch (neuron_balances.get(id)) {
+      case (null) {
+        if (new_balance > 0) {
+          neuron_balances.put(id, { var balances = [{ icrc1_ledger_canister_id; var amount = new_balance }] });
+        };
+      };
+      case (?lb) {
+        for (b in lb.balances.vals()) {
+          if (b.icrc1_ledger_canister_id == icrc1_ledger_canister_id) { b.amount := new_balance; return };
+        };
+        if (new_balance > 0) {
+          lb.balances := Array.append(lb.balances, [{ icrc1_ledger_canister_id; var amount = new_balance }]);
+        };
+      };
+    };
+  };
+
+  private func increase_neuron_balance(id : Blob, icrc1_ledger_canister_id : Principal, amount : Nat) : Nat {
+    let nb = get_neuron_balance(id, icrc1_ledger_canister_id) + amount;
+    set_neuron_balance(id, icrc1_ledger_canister_id, nb);
+    nb;
+  };
+
+  private func decrease_neuron_balance(id : Blob, icrc1_ledger_canister_id : Principal, amount : Nat) : Bool {
+    let b = get_neuron_balance(id, icrc1_ledger_canister_id);
+    if (b < amount) return false;
+    set_neuron_balance(id, icrc1_ledger_canister_id, b - amount);
+    true;
+  };
+
+  // LEGACY SPLIT (see the state above)
+
+  transient let LEGACY_SPLIT_BUSY : Text = "The RLL is moving earlier rewards onto the neurons that earned them (once, after its upgrade). Claims resume in a few minutes.";
+
+  // Pending: not done, and there is (or was, when it started) something to split. A fresh
+  // canister never has principal balances, so it never waits.
+  private func legacy_split_pending() : Bool {
+    not legacy_split_done and (legacy_split_started or balances.size() > 0);
+  };
+
+  // Started from postupgrade, and again when the vote index finishes rebuilding (the weights
+  // come from it). Arms a timer only while there is work.
+  private func ensure_legacy_split<system>() {
+    if (not legacy_split_pending()) {
+      if (not legacy_split_done and balances.size() == 0) { legacy_split_done := true };
+      return;
+    };
+    if (not vote_index_ready) return; // vote_index_rebuild_tick calls this again when ready
+    if (legacy_split_timer != null) return;
+    legacy_split_timer := ?Timer.setTimer<system>(#seconds 0, legacy_split_tick);
+  };
+
+  // owner -> the neurons the stored owner map attributes to it
+  private func legacy_split_neurons_of() : Map.HashMap<Principal, Buffer.Buffer<Blob>> {
+    switch (legacy_split_owner_neurons) {
+      case (?m) m;
+      case null {
+        let m = Map.HashMap<Principal, Buffer.Buffer<Blob>>(owners.size() + 1, Principal.equal, Principal.hash);
+        for ((nid, owner) in owners.entries()) {
+          switch (m.get(owner)) {
+            case (?b) { b.add(nid) };
+            case null { let b = Buffer.Buffer<Blob>(2); b.add(nid); m.put(owner, b) };
+          };
+        };
+        legacy_split_owner_neurons := ?m;
+        m;
+      };
+    };
+  };
+
+  private func legacy_split_add_moved(token : Principal, amount : Nat) {
+    var found = false;
+    legacy_split_moved := Array.map<(Principal, Nat), (Principal, Nat)>(legacy_split_moved, func((t, a)) {
+      if (t == token) { found := true; (t, a + amount) } else { (t, a) };
+    });
+    if (not found) { legacy_split_moved := Array.append(legacy_split_moved, [(token, amount)]) };
+  };
+
+  // Splits one principal's balances onto its neurons. Synchronous (one message).
+  private func legacy_split_owner<system>(owner : Principal) {
+    let lb = switch (balances.get(owner)) { case (?lb) lb; case null return };
+    let neuron_list : [Blob] = switch (legacy_split_neurons_of().get(owner)) { case (?b) Buffer.toArray(b); case null [] };
+    // weights: cast voting power over all imported proposals (the vote index)
+    var total_w : Nat = 0;
+    let weights = Buffer.Buffer<(Blob, Nat)>(neuron_list.size());
+    if (owner != sneed_exclude_principal) {
+      for (nid in neuron_list.vals()) {
+        switch (vote_index.get(nid)) {
+          case (?c) { if (c.vp > 0) { weights.add((nid, c.vp)); total_w += c.vp } };
+          case null {};
+        };
+      };
+    };
+    var kept_any = false;
+    let tokens_v = Buffer.Buffer<T3.Value>(lb.balances.size());
+    for (b in lb.balances.vals()) {
+      let a = b.amount;
+      if (a > 0) {
+        var moved : Nat = 0;
+        let parts = Buffer.Buffer<(Blob, Nat)>(weights.size());
+        if (total_w > 0) {
+          // floored shares; the rounding remainder goes to the heaviest neuron (the first if tied),
+          // so only a principal without a voting neuron keeps anything
+          var top = 0;
+          var i = 0;
+          for ((_, w) in weights.vals()) { if (w > weights.get(top).1) { top := i }; i += 1 };
+          var floored : Nat = 0;
+          for ((_, w) in weights.vals()) { floored += a * w / total_w };
+          let remainder : Nat = a - floored;
+          i := 0;
+          for ((nid, w) in weights.vals()) {
+            let share = a * w / total_w + (if (i == top) remainder else 0);
+            if (share > 0) {
+              ignore increase_neuron_balance(nid, b.icrc1_ledger_canister_id, share);
+              parts.add((nid, share));
+              moved += share;
+            };
+            i += 1;
+          };
+        };
+        b.amount := a - moved;
+        if (a > moved) { kept_any := true };
+        if (moved > 0) { legacy_split_add_moved(b.icrc1_ledger_canister_id, moved) };
+        tokens_v.add(#Map([
+          ("token", Icrc3Log.principal(b.icrc1_ledger_canister_id)), ("amount", #Nat(a)),
+          ("moved", #Nat(moved)), ("kept", #Nat(a - moved)), ("neurons", icrc3_neuron_amounts(Buffer.toArray(parts))),
+        ]));
+      };
+    };
+    if (kept_any) { legacy_split_kept_owners += 1 };
+    if (tokens_v.size() > 0) {
+      icrc3_add<system>("rll_legacy_split", [
+        ("owner", Icrc3Log.principal(owner)), ("tokens", #Array(Buffer.toArray(tokens_v))),
+      ]);
+    };
+  };
+
+  private func legacy_split_tick() : async () {
+    legacy_split_timer := null;
+    if (legacy_split_done) return;
+    if (not legacy_split_started) {
+      legacy_split_queue := Iter.toArray(balances.keys());
+      legacy_split_next := 0;
+      legacy_split_started := true;
+    };
+    let until = IC.performanceCounter(0) + LEGACY_SPLIT_SLICE;
+    while (legacy_split_next < legacy_split_queue.size() and IC.performanceCounter(0) < until) {
+      legacy_split_owner<system>(legacy_split_queue[legacy_split_next]);
+      legacy_split_next += 1;
+    };
+    if (legacy_split_next >= legacy_split_queue.size()) {
+      legacy_split_done := true;
+      legacy_split_owner_neurons := null;
+      icrc3_add<system>("rll_legacy_split_done", [
+        ("owners", #Nat(legacy_split_queue.size())), ("kept_owners", #Nat(legacy_split_kept_owners)),
+        ("moved", icrc3_ledger_amounts(legacy_split_moved)),
+      ]);
+      legacy_split_queue := [];
+    } else {
+      legacy_split_timer := ?Timer.setTimer<system>(#seconds 0, legacy_split_tick);
+    };
+  };
+
+  public query func get_legacy_split_status() : async {
+    done : Bool; started : Bool; owners : Nat; next : Nat; kept_owners : Nat; moved : [(Principal, Nat)];
+  } {
+    // done: finished, or nothing to split (a fresh canister)
+    { done = not legacy_split_pending(); started = legacy_split_started;
+      owners = Nat.max(legacy_split_queue.size(), legacy_split_next); // the queue is dropped when done
+      next = legacy_split_next;
+      kept_owners = legacy_split_kept_owners; moved = legacy_split_moved };
+  };
+
+  // Per neuron id, its balances (token, amount). At most 1,000 ids.
+  public query func neuron_balances_of(ids : [Blob]) : async [(Blob, [(Principal, Nat)])] {
+    let out = Buffer.Buffer<(Blob, [(Principal, Nat)])>(ids.size());
+    var n = 0;
+    label ids_loop for (id in ids.vals()) {
+      if (n >= 1_000) break ids_loop;
+      n += 1;
+      switch (neuron_balances.get(id)) {
+        case (null) { out.add((id, [])) };
+        case (?lb) {
+          out.add((id, Array.map<T.LocalBalance, (Principal, Nat)>(lb.balances, func(b) { (b.icrc1_ledger_canister_id, b.amount) })));
+        };
+      };
+    };
+    Buffer.toArray(out);
+  };
+
+  // All neuron balances, a page at a time (at most 2,000; in no particular but stable order
+  // between changes).
+  public query func get_neuron_balances_page(start : Nat, length : Nat) : async { total : Nat; balances : [(Blob, [(Principal, Nat)])] } {
+    let all = Iter.toArray(neuron_balances.entries());
+    let len = Nat.min(length, 2_000);
+    let out = Buffer.Buffer<(Blob, [(Principal, Nat)])>(len);
+    var i = start;
+    while (i < all.size() and i < start + len) {
+      let (id, lb) = all[i];
+      out.add((id, Array.map<T.LocalBalance, (Principal, Nat)>(lb.balances, func(b) { (b.icrc1_ledger_canister_id, b.amount) })));
+      i += 1;
+    };
+    { total = all.size(); balances = Buffer.toArray(out) };
+  };
+
   // The shares of a distribution, plus what the ICRC-3 log reports about them: each
   // owner's cast voting power in the range, the number of neurons that counted and the
   // total voting power (the basis of every share). The shares are computed as they always were.
@@ -1742,6 +2081,8 @@ shared (deployer) persistent actor class SneedRLL() = this {
     owner_vp : Map.HashMap<Principal, Nat>;
     neurons : Nat;
     vp_total : Nat64;
+    // per owner, the neurons whose shares make up its share: each neuron is credited its own
+    neuron_shares : Map.HashMap<Principal, Buffer.Buffer<(Blob, Nat)>>;
   } {
 
     // from the cached vote index (the cycle always shares over proposals 1..highest closed)
@@ -1749,6 +2090,7 @@ shared (deployer) persistent actor class SneedRLL() = this {
     let vp_total = sum_votes_total(votes, exclude_principal);
     let shares = Map.HashMap<Principal, Nat>(votes.size(), Principal.equal, Principal.hash);
     let owner_vp = Map.HashMap<Principal, Nat>(votes.size(), Principal.equal, Principal.hash);
+    let neuron_shares = Map.HashMap<Principal, Buffer.Buffer<(Blob, Nat)>>(votes.size(), Principal.equal, Principal.hash);
     var neurons_counted : Nat = 0;
 
     let exclude : Principal = switch (exclude_principal) {
@@ -1775,9 +2117,14 @@ shared (deployer) persistent actor class SneedRLL() = this {
 
                   let share_of_total : Float = float_from_nat64(vp) / float_from_nat64(vp_total);
                   let share : Float = share_of_total * Float.fromInt(amount_to_share);
-                  let floored_share: Nat = Int.abs(Float.toInt(Float.floor(share))) + existing_vp;
+                  let neuron_share : Nat = Int.abs(Float.toInt(Float.floor(share)));
+                  let floored_share: Nat = neuron_share + existing_vp;
 
                   shares.put(owner, floored_share);
+                  switch (neuron_shares.get(owner)) {
+                    case (?b) { b.add((neuron_id, neuron_share)) };
+                    case null { let b = Buffer.Buffer<(Blob, Nat)>(2); b.add((neuron_id, neuron_share)); neuron_shares.put(owner, b) };
+                  };
 
                   let owner_vp_before : Nat = switch (owner_vp.get(owner)) { case (?v) v; case null 0 };
                   owner_vp.put(owner, owner_vp_before + Nat64.toNat(vp));
@@ -1790,7 +2137,7 @@ shared (deployer) persistent actor class SneedRLL() = this {
       };
     };
 
-    { shares = Iter.toArray(shares.entries()); owner_vp; neurons = neurons_counted; vp_total };
+    { shares = Iter.toArray(shares.entries()); owner_vp; neurons = neurons_counted; vp_total; neuron_shares };
   };
 
   private func sum_votes_total(votes : Map.HashMap<Blob, Nat64>, exclude_principal : ?Principal) : Nat64 {
@@ -2238,6 +2585,7 @@ shared (deployer) persistent actor class SneedRLL() = this {
       vote_index_ready := true;
       vote_index_rebuild_keys := [];
       vote_index_rebuilt_at := Time.now();
+      ensure_legacy_split<system>();
     } else {
       vote_index_rebuild_timer := ?Timer.setTimer<system>(#seconds 0, vote_index_rebuild_tick);
     };
@@ -2404,6 +2752,7 @@ shared (deployer) persistent actor class SneedRLL() = this {
     stable_owners := Iter.toArray(owners.entries());
     stable_props := Iter.toArray(props.entries());
     stable_balances := Iter.toArray(balances.entries());
+    stable_neuron_balances := Iter.toArray(neuron_balances.entries());
     stable_whitelisted_tokens := Iter.toArray(whitelisted_tokens.entries());
     stable_known_tokens := Iter.toArray(known_tokens.entries());
     stable_total_distributions := Iter.toArray(total_distributions.entries());
@@ -2430,6 +2779,7 @@ shared (deployer) persistent actor class SneedRLL() = this {
     stable_owners := [];
     stable_props := [];
     stable_balances := [];
+    stable_neuron_balances := [];
     stable_whitelisted_tokens := [];
     stable_known_tokens := [];
     stable_total_distributions := [];
@@ -2446,6 +2796,8 @@ shared (deployer) persistent actor class SneedRLL() = this {
     rebuild_event_stats();
     // the vote indexes (transient): rebuilt from the imported ballots by a timer, in slices
     start_vote_index_rebuild<system>();
+    // the legacy split (once): waits for the vote index, which calls it again when ready
+    ensure_legacy_split<system>();
 
     recover_timers_after_upgrade<system>();
 
@@ -2494,7 +2846,9 @@ shared (deployer) persistent actor class SneedRLL() = this {
     wallet_token_check_ticks := 0;
     current_wallet_being_checked := null;
 
-    if (cycle_was_running) {
+    // (not while the legacy split is pending: a cycle imports neurons, which would change the
+    // owner map the split reads; the next cycle after the split shares what is undistributed)
+    if (cycle_was_running and not legacy_split_pending()) {
       begin_distribution_cycle<system>();
     };
 
@@ -2519,9 +2873,11 @@ shared (deployer) persistent actor class SneedRLL() = this {
   public shared ({ caller }) func clear_balances() : async () { 
     assert is_admin(caller);
     let owners_before = balances.size();
+    let neurons_before = neuron_balances.size();
     let totals_before = icrc3_ledger_amounts(get_all_token_balances());
     for (key in balances.keys()) { balances.delete(key); }; 
-    icrc3_admin<system>(caller, "clear_balances", [("owners", #Nat(owners_before)), ("totals", totals_before)]);
+    for (key in neuron_balances.keys()) { neuron_balances.delete(key); };
+    icrc3_admin<system>(caller, "clear_balances", [("owners", #Nat(owners_before)), ("neurons", #Nat(neurons_before)), ("totals", totals_before)]);
   };
 
   public shared ({ caller }) func clear_total_distributions() : async () { 
@@ -2572,6 +2928,7 @@ shared (deployer) persistent actor class SneedRLL() = this {
       ("claim_events", #Nat(claim_events.size())),
     ];
     for (key in balances.keys()) { balances.delete(key); }; 
+    for (key in neuron_balances.keys()) { neuron_balances.delete(key); };
     for (key in total_distributions.keys()) { total_distributions.delete(key); };
     for (key in user_distributions.keys()) { user_distributions.delete(key); };
     user_distribution_events.clear(); 
@@ -2589,6 +2946,7 @@ shared (deployer) persistent actor class SneedRLL() = this {
   public query func imported_owners_count() : async Nat { owners.size(); };
   public query func imported_props_count() : async Nat { props.size(); };
   public query func balances_count() : async Nat { balances.size(); };
+  public query func neuron_balances_count() : async Nat { neuron_balances.size(); };
 
   public shared ({ caller }) func clear_imported_neurons() : async () { 
     assert is_admin(caller);
@@ -2598,6 +2956,7 @@ shared (deployer) persistent actor class SneedRLL() = this {
   };
   public shared ({ caller }) func clear_imported_owners() : async () { 
     assert is_admin(caller);
+    assert not legacy_split_pending(); // the split reads the stored owner map
     let count = owners.size();
     for (key in owners.keys()) { owners.delete(key); }; 
     icrc3_admin<system>(caller, "clear_imported_owners", [("count", #Nat(count))]);
@@ -4385,6 +4744,8 @@ shared (deployer) persistent actor class SneedRLL() = this {
       "rll_claim",
       "rll_claim_incident",
       "rll_claim_incident_resolve",
+      "rll_legacy_split",
+      "rll_legacy_split_done",
       "rll_config_update",
       "rll_admin_action",
     ];
@@ -4445,6 +4806,15 @@ shared (deployer) persistent actor class SneedRLL() = this {
     let out = Buffer.Buffer<T3.Value>(pairs.size());
     for ((owner, amount) in pairs.vals()) {
       if (amount > 0) { out.add(#Map([("owner", Icrc3Log.principal(owner)), ("amount", #Nat(amount))])) };
+    };
+    #Array(Buffer.toArray(out));
+  };
+
+  /// Neuron ids and amounts as an Array of Map { neuron (Blob); amount }.
+  private func icrc3_neuron_amounts(pairs : [(Blob, Nat)]) : T3.Value {
+    let out = Buffer.Buffer<T3.Value>(pairs.size());
+    for ((id, amount) in pairs.vals()) {
+      if (amount > 0) { out.add(#Map([("neuron", #Blob(id)), ("amount", #Nat(amount))])) };
     };
     #Array(Buffer.toArray(out));
   };
@@ -4601,6 +4971,10 @@ shared (deployer) persistent actor class SneedRLL() = this {
     #balance_reconciliation : Any;
     #balance_reconciliation_from_balances : Any;
     #balances_count : Any;
+    #neuron_balances_count : Any;
+    #neuron_balances_of : Any;
+    #get_neuron_balances_page : Any;
+    #get_legacy_split_status : Any;
     #balances_of_hotkey : Any;
     #balances_of_hotkey_neurons : Any;
     #caller_is_admin : Any;
@@ -4709,6 +5083,10 @@ shared (deployer) persistent actor class SneedRLL() = this {
         or #balance_of _
         or #balance_reconciliation_from_balances _
         or #balances_count _
+        or #neuron_balances_count _
+        or #neuron_balances_of _
+        or #get_neuron_balances_page _
+        or #get_legacy_split_status _
         or #balances_of_hotkey_neurons _
         or #caller_is_admin _
         or #get_all_token_max_distributions _
