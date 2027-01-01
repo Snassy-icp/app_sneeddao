@@ -84,6 +84,10 @@ module {
         #InProgress;                       // a transfer of this lock (or its owner's tokens) is running
         #Invalid : Text;                   // the change is not allowed; the text says why
     };
+    /// emergency_unlock_pool / emergency_unlock_all_pools: lock ids unlocked, and those left
+    /// alone because an operation on them was in flight (run the proposal again for those).
+    public type EmergencyUnlockResult = { unlocked : [LockId]; skipped_in_flight : [LockId] };
+
     public type LockOpResult = {
         #Ok : LockState;
         #Err : LockOpError;

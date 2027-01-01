@@ -866,3 +866,59 @@ describe('lock age and earliest unlock', () => {
     expect((await state(oldAdmin, plain)).created_at).toEqual([createdTs.get(plain)]);
   });
 });
+
+describe('emergency unlocks (GNSF, by SNS proposal)', () => {
+  const HOUR = 3_600n * 1_000_000_000n;
+  const POS_PLAIN = 21n;
+  const POS_DELAY = 22n;
+  let gov, plainId, delayId, poolB;
+  const state = async (id) => (await lock.get_lock_state(id))[0];
+  const lockOn = async (pos, delay) => {
+    await pool.mint_position(bob, pos, 300_000n);
+    expect(await lockBob.claim_position(poolId, pos)).toBe(true);
+    unwrap(await poolBob.transferPosition(bob, lockId, pos));
+    return unwrap(await lockBob.create_position_lock(poolId, 1n, pos, (await nowNs()) + 2n * HOUR, tokenAId, tokenBId, delay));
+  };
+
+  beforeAll(async () => {
+    gov = actorAs(pic, sneedLockIdl, lockId, SNEED_GOVERNANCE);
+    plainId = await lockOn(POS_PLAIN, []);
+    delayId = await lockOn(POS_DELAY, [HOUR]);
+    poolB = Principal.fromText('aaaaa-aa'); // a pool id with no locks on it
+  });
+
+  it('only the SNEED governance canister can unlock', async () => {
+    await expect(lockBob.emergency_unlock_pool(poolId, 'ICPSwap is down')).rejects.toThrow(/Only the SNEED governance/);
+    await expect(lock.emergency_unlock_all_pools('ICPSwap is down')).rejects.toThrow(/Only the SNEED governance/);
+    expect(await state(plainId)).toMatchObject({ locked: true });
+  });
+
+  it('validates: a reason is required, and the locks it would unlock are listed', async () => {
+    expect(await lock.validate_emergency_unlock_pool(poolId, '')).toHaveProperty('Err');
+    const ok = (await lock.validate_emergency_unlock_pool(poolId, 'ICPSwap is down')).Ok;
+    expect(ok).toContain(plainId.toString());
+    expect(ok).toContain(delayId.toString());
+    expect((await lock.validate_emergency_unlock_pool(poolB, 'x')).Ok).toMatch(/: 0 lock/);
+  });
+
+  it('unlocks every lock of one pool while the pool does not answer, then owners withdraw', async () => {
+    expect((await gov.emergency_unlock_pool(poolB, "nothing there")).unlocked).toEqual([]);
+    expect(await state(plainId)).toMatchObject({ locked: true });
+    await pic.stopCanister({ canisterId: poolId, sender: admin }); // ICPSwap is down
+    const r = await gov.emergency_unlock_pool(poolId, 'ICPSwap is down');
+    await pic.startCanister({ canisterId: poolId, sender: admin });
+    expect(r.unlocked).toEqual(expect.arrayContaining([plainId, delayId]));
+    expect(r.skipped_in_flight).toEqual([]);
+    for (const id of [plainId, delayId]) {
+      expect(await state(id)).toMatchObject({ locked: false, dissolve_delay: 0n });
+    }
+    const block = await lastBlock();
+    expect(btype(block)).toBe('sneedlock_emergency_unlock');
+    expect(txField(block, 'reason')).toEqual({ Text: 'ICPSwap is down' });
+    expect(txField(block, 'caller')).toBeDefined();
+    unwrap(await lockBob.transfer_position(bob, poolId, POS_PLAIN));
+    unwrap(await lockBob.transfer_position(bob, poolId, POS_DELAY));
+    expect((await pool.position_owner(POS_DELAY))[0].toText()).toBe(bob.toText());
+    expect((await gov.emergency_unlock_all_pools('again')).unlocked).not.toEqual(expect.arrayContaining([plainId]));
+  });
+});
